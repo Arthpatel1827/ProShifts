@@ -3,16 +3,32 @@ if __name__ == "__main__":
     # Must run before anything else is imported. Flask-SocketIO uses eventlet with a
     # Redis message queue; without patching, every socket connection fails with
     # "Redis requires a monkey patched socket library to work with eventlet".
+    import os
+
+    if os.name == "nt":
+        # Windows keeps "localhost" out of its hosts file and resolves it inside the OS,
+        # so eventlet's own DNS resolver answers "No address found" (error 11001) for a
+        # "localhost" Redis URL — one stale line in backend/.env, or a REDIS_URL variable
+        # in the OS, is enough — and every request then fails with HTTP 500 in the rate
+        # limiter. Use the OS resolver here. eventlet reads this when it is imported, so
+        # it has to be set first; an explicit EVENTLET_NO_GREENDNS in the environment wins.
+        os.environ.setdefault("EVENTLET_NO_GREENDNS", "yes")
     import eventlet
     eventlet.monkey_patch()
 
 import os
 import sys
+from urllib.parse import urlsplit
 from flask import Flask, jsonify
 from flask_cors import CORS
-from dotenv import load_dotenv
+from dotenv import dotenv_values, find_dotenv, load_dotenv
 
-load_dotenv()
+# load_dotenv never overrides a variable the OS already has, and a value written in .env
+# beats the defaults in config.py. Startup reports which one supplied each Redis setting
+# (see _redis_config_summary), so keep the file's own values to compare against.
+_DOTENV_FILE = find_dotenv()
+_DOTENV_VALUES = dotenv_values(_DOTENV_FILE) if _DOTENV_FILE else {}
+load_dotenv(_DOTENV_FILE or None)
 
 from config import DevConfig, ProdConfig
 from extensions import init_extensions, socketio
@@ -50,6 +66,44 @@ def _configure_logging(app):
         logging.getLogger("proshifts.ai").setLevel(_level("AI_LOG_LEVEL"))
 
 
+def _redis_config_summary(config, environ, dotenv_vals, dotenv_file):
+    """One line saying which Redis every part of the backend will use, and why.
+
+    A "localhost" that survives in a local .env (or an OS variable) silently beats the
+    127.0.0.1 defaults in config.py, so the source of each value is part of the answer.
+    Only host, port and database are shown — never credentials.
+    """
+    def target(url):
+        if not url:
+            return "off"
+        try:
+            parts = urlsplit(url)
+            return f"{parts.hostname}:{parts.port or 6379}{parts.path}"
+        except ValueError:
+            return "unreadable URL"
+
+    def source(*names):
+        # Compared with the file's contents rather than tracked while loading: Flask's
+        # debug reloader restarts the process with the loaded values already in the
+        # environment, so "was it there before load_dotenv?" would mislabel them.
+        for name in names:
+            if name in environ:
+                if dotenv_vals.get(name) == environ[name]:
+                    return ".env"
+                return "OS environment"
+        return "default"
+
+    return (
+        f"Redis: rate limits and token blocklist {target(config.get('REDIS_URL'))} "
+        f"[{source('REDIS_URL')}]; "
+        f"Socket.IO queue {target(config.get('SOCKETIO_MESSAGE_QUEUE'))} "
+        f"[{source('SOCKETIO_MESSAGE_QUEUE', 'REDIS_URL')}]; "
+        f"Celery broker {target(config.get('CELERY_BROKER_URL'))} [{source('CELERY_BROKER_URL')}], "
+        f"results {target(config.get('CELERY_RESULT_BACKEND'))} [{source('CELERY_RESULT_BACKEND')}]. "
+        f".env file: {dotenv_file or 'none found'}"
+    )
+
+
 def create_app():
     app = Flask(__name__)
     app.config.from_object(
@@ -73,6 +127,10 @@ def create_app():
 
     init_extensions(app)
     _configure_logging(app)
+
+    import logging as _logging
+    _logging.getLogger("proshifts.config").info(
+        _redis_config_summary(app.config, os.environ, _DOTENV_VALUES, _DOTENV_FILE))
 
     # Clock-in PINs need their own key. Missing → PIN features answer 503 with what to set;
     # the rest of the app works. The value itself is never logged.

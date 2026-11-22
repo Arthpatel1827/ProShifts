@@ -20,6 +20,13 @@ flask --app app.py db upgrade -d migrations
 python app.py                                        # http://localhost:5000
 ```
 
+No Redis installed? One container is enough for `python app.py` (the compose stack's own
+Redis is internal to Docker and is not reachable from the host):
+
+```bash
+docker run -d --name proshifts-redis -p 127.0.0.1:6379:6379 redis:7-alpine
+```
+
 Run the server with `python app.py`, not `flask run`: the entrypoint applies the eventlet
 monkey-patch that Socket.IO needs to talk to Redis. In production (and in Docker) use
 gunicorn, whose eventlet worker patches for you:
@@ -44,6 +51,29 @@ Native mobile clients are allowed to open sockets regardless of `CORS_ORIGINS`.
 | `TRUSTED_PROXY_COUNT` | `0` | Proxy hops allowed to set `X-Forwarded-For`. Set to `1` behind Caddy/nginx; leave `0` if Flask is exposed directly, or clients could spoof their IP |
 | `RATELIMIT_DEFAULT` | `3000 per hour;300 per minute` | Per signed-in user, or per IP when anonymous |
 | `AUTO_CREATE_TABLES` | `true` | Run `db.create_all()` at startup. `false` in Docker, where migrations own the schema |
+
+### Redis addresses: which one is the server using?
+
+At startup the server logs one line saying which Redis each part uses and where the value
+came from, for example:
+
+```
+Redis: rate limits and token blocklist 127.0.0.1:6379/0 [.env]; Socket.IO queue 127.0.0.1:6379/0 [.env];
+Celery broker 127.0.0.1:6379/1 [.env], results 127.0.0.1:6379/2 [.env]. .env file: C:\Dev\ProShifts\backend\.env
+```
+
+`[default]` is the built-in value in `config.py`, `[.env]` is `backend/.env`, and
+`[OS environment]` is a variable set in Windows itself, which always beats `.env`. Only the
+host, port and database number are shown, never credentials.
+
+**HTTP 500 with `Error 11001 connecting to localhost:6379. No address found`** — Redis is
+fine; the server was told to reach it as `localhost`, and eventlet's own name lookup cannot
+resolve `localhost` on Windows. `python app.py` now uses the Windows name lookup instead, so
+this should no longer happen, but the local value should still be the loopback address. A
+`backend/.env` copied from an older `.env.example` keeps `redis://localhost:6379/...` (the
+file is not tracked by git, so pulling never updates it). Change the three Redis lines to
+`127.0.0.1`, or delete them to use the built-in defaults, and restart. Docker is unaffected:
+the compose file sets `redis://redis:6379/...` itself.
 
 ### Timezones
 
