@@ -83,7 +83,8 @@ def test_successful_clock_in_then_choose_then_out(app, client, world):
     assert res.status_code == 200, res.get_json()
     body = res.get_json()
     assert body["status"] == "clocked_in" and body["first_name"] == "Sam" and body["shift"]["start"]
-    assert set(body) == {"status", "first_name", "shift"}  # nothing else on a shared screen
+    # Nothing personal beyond the first name on a shared screen; "time" is the punch time.
+    assert set(body) == {"status", "first_name", "shift", "time"}
     with app.app_context():
         e = TimeEntry.query.filter_by(user_id=world.staff_a).first()
         assert e and e.shift_id and e.clock_out is None
@@ -246,3 +247,116 @@ def test_pin_hash_does_not_depend_on_jwt_secret(app, client, world):
 def test_zero_pin_is_too_easy(client, world):
     res = set_pin(client, world, world.staff_a, "0000")
     assert res.status_code == 400 and "too easy" in res.get_json()["error"]
+
+
+# ── Start screen: today's list, then the person's own actions ────────────────
+def today(client, token):
+    r = client.get("/kiosk/today", headers={"X-Kiosk-Token": token})
+    assert r.status_code == 200, r.get_json()
+    return r.get_json()["people"]
+
+
+def pick(client, token, user_id, pin, action):
+    return client.post("/kiosk/punch", headers={"X-Kiosk-Token": token},
+                       json={"user_id": user_id, "pin": pin, "action": action})
+
+
+def test_today_lists_who_works_here_nearest_start_first(app, client, world):
+    shift_now(world, world.staff_a, minutes_from_now=3)            # about to start
+    shift_now(world, world.manager_a, minutes_from_now=-120, hours=8)  # started 2h ago
+    token = tablet(client, world)
+    people = today(client, token)
+    assert [p["user_id"] for p in people] == [world.staff_a, world.manager_a]
+    sam = people[0]
+    assert sam["name"] == "Sam S." and sam["status"] == "not_started" and sam["options"] == ["clock_in"]
+    assert sam["start"] and sam["end"] and sam["role"] is None
+    assert set(sam) == {"user_id", "name", "role", "start", "end", "status", "since", "options"}
+    assert client.get("/kiosk/today", headers={"X-Kiosk-Token": "nope"}).status_code == 401
+
+
+def test_each_status_offers_only_its_actions_and_clock_out_leaves_the_list(app, client, world):
+    shift_now(world, world.staff_a, minutes_from_now=-5, hours=0.25)
+    set_pin(client, world, world.staff_a)
+    token = tablet(client, world)
+    sam = world.staff_a
+
+    r = pick(client, token, sam, "4827", "clock_out")               # not started: clock in only
+    assert r.status_code == 400 and r.get_json()["error"] == "You're not clocked in."
+    assert pick(client, token, sam, "4827", "clock_in").get_json()["status"] == "clocked_in"
+    p = today(client, token)[0]
+    assert p["status"] == "working" and p["options"] == ["break_start", "clock_out"] and p["since"]
+
+    assert pick(client, token, sam, "4827", "clock_in").get_json()["error"] == "You're already clocked in."
+    body = pick(client, token, sam, "4827", "break_start").get_json()
+    assert body["status"] == "break_started" and body["break_minutes"] == 30 and body["time"]
+    assert today(client, token)[0]["options"] == ["break_end"]
+    assert pick(client, token, sam, "4827", "clock_out").get_json()["error"] == "End your break first."
+    assert pick(client, token, sam, "4827", "break_end").get_json()["status"] == "break_ended"
+
+    body = pick(client, token, sam, "4827", "clock_out").get_json()
+    assert body["status"] == "clocked_out" and body["worked_minutes"] is not None
+    assert today(client, token) == []                                 # done for the day
+
+
+def test_someone_elses_pin_on_your_name_is_an_invalid_pin(app, client, world):
+    shift_now(world, world.staff_a)
+    shift_now(world, world.manager_a)
+    set_pin(client, world, world.staff_a, "4827")
+    set_pin(client, world, world.manager_a, "5938")
+    token = tablet(client, world)
+    r = pick(client, token, world.staff_a, "5938", "clock_in")       # the manager's PIN on Sam
+    assert r.status_code == 400 and r.get_json() == {"error": "Invalid PIN.", "code": "INVALID_PIN"}
+    with app.app_context():
+        assert TimeEntry.query.count() == 0
+        assert KioskDevice.query.first().failed_attempts == 1       # counts toward the lockout
+
+
+def test_a_borrowed_person_punches_on_the_other_stores_tablet(app, client, world):
+    from services.rbac_service import sync_owner_level_access
+    with app.app_context():
+        sync_owner_level_access(world.comp_a)                         # owner at Uptown too
+    up_token = tablet(client, world, who=world.owner_a, loc=world.loc_a2)
+    # Sam works at Downtown; an owner puts him on one Uptown shift.
+    start = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=5)
+    sid = world.shift(world.loc_a2, start, hours=4, status="published")
+    assert client.post(f"/shifts/{sid}/assign", headers=world.headers(world.owner_a),
+                       json={"user_id": world.staff_a, "allow_outside_availability": True}).status_code == 200
+    set_pin(client, world, world.staff_a)
+    assert [p["user_id"] for p in today(client, up_token)] == [world.staff_a]
+    r = pick(client, up_token, world.staff_a, "4827", "clock_in")
+    assert r.status_code == 200 and r.get_json()["status"] == "clocked_in", r.get_json()
+
+
+def test_short_names_never_show_a_full_surname_or_email():
+    from types import SimpleNamespace as U
+    from services.kiosk_service import KioskService
+    n = KioskService._short_name
+    assert n(U(display_name="Riley Chen", username="x")) == "Riley C."
+    assert n(U(display_name="Mary Anne Smith", username="x")) == "Mary S."
+    assert n(U(display_name="", username="jordan.lee@example.test")) == "Jordan L."
+    assert n(U(display_name="Cher", username="x")) == "Cher"
+
+
+def test_two_break_taps_at_once_make_one_break(app, client, world):
+    """A double-tap sends two requests together; the open time entry is locked while a
+    break starts, so the second is refused instead of opening a second break."""
+    import threading
+    from models import BreakEntry
+    shift_now(world, world.staff_a, minutes_from_now=-5, hours=2)
+    set_pin(client, world, world.staff_a)
+    token = tablet(client, world)
+    assert pick(client, token, world.staff_a, "4827", "clock_in").status_code == 200
+    results = []
+
+    def tap():
+        with app.test_client() as c:
+            results.append(pick(c, token, world.staff_a, "4827", "break_start").status_code)
+
+    threads = [threading.Thread(target=tap) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    with app.app_context():
+        assert BreakEntry.query.filter(BreakEntry.break_end.is_(None)).count() == 1
+    assert sorted(results) == [200, 400]

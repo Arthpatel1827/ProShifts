@@ -267,3 +267,15 @@ class AnalyticsController:
             return jsonify({'error': 'week_start must be YYYY-MM-DD'}), 400
         return jsonify(employee_hours(location_id, week_start)), 200
 
+    # GET /admin/analytics/breaks?location_id=  "Breaks next" on the dashboard
+    def break_suggestions(self):
+        from services.break_suggestion_service import break_suggestions
+        manager_id  = int(get_jwt_identity())
+        location_id = request.args.get('location_id', type=int)
+        if not location_id:
+            return jsonify({'error': 'location_id required'}), 400
+        _emp, err_resp, err_code = self._check_permission(manager_id, location_id)
+        if err_resp:
+            return err_resp, err_code
+        return jsonify(break_suggestions(location_id)), 200
+

@@ -1,113 +1,179 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CheckCircle2, Coffee, Delete, Loader2, LogOut, Lock, XCircle } from "lucide-react";
+import {
+    ChevronRight, Coffee, Delete, Loader2, Lock, LogIn, LogOut, Play, Smile, CheckCircle2, XCircle,
+} from "lucide-react";
 import { cn } from "@/lib/utils";
 
 type Session = { device: string; location: string | null; company: string | null; timezone: string };
-type Result =
-    | { kind: "choose"; name: string; pin: string }
-    | { kind: "done"; title: string; detail?: string; tone: "success" | "info" }
+type Action = "clock_in" | "break_start" | "break_end" | "clock_out";
+type Person = {
+    user_id: number; name: string; role: string | null; start: string; end: string;
+    status: "not_started" | "working" | "on_break"; since: string | null; options: Action[];
+};
+type Screen =
+    | { kind: "list" }
+    | { kind: "actions"; person: Person }
+    | { kind: "pin"; person: Person; action: Action; error?: string }
+    | { kind: "done"; tone: "success" | "break" | "back" | "bye"; title: string; lines: string[] }
     | { kind: "error"; message: string; locked?: boolean };
 
+const ACTION = {
+    clock_in: { label: "Clock in", sub: "Start your shift", Icon: LogIn, verb: "Clock in" },
+    break_start: { label: "Start break", sub: "Pause the clock", Icon: Coffee, verb: "Start break" },
+    break_end: { label: "End break", sub: "Back to work", Icon: Play, verb: "End break" },
+    clock_out: { label: "Clock out", sub: "End your shift", Icon: LogOut, verb: "Clock out" },
+} satisfies Record<Action, { label: string; sub: string; Icon: typeof LogIn; verb: string }>;
+
+const STATUS = {
+    not_started: (p: Person) => ({ text: `Starts ${p.start}`, cls: "bg-muted text-muted-foreground" }),
+    working: (p: Person) => ({ text: p.since ? `Working since ${p.since}` : "Working", cls: "bg-success/15 text-success" }),
+    on_break: (p: Person) => ({ text: p.since ? `On break since ${p.since}` : "On break", cls: "bg-warning/15 text-warning" }),
+};
+
 const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
-const RESET_MS = { done: 5000, error: 3500, choose: 15000 };
+const IDLE_MS = 30_000;          // back to the list after 30 s without a tap
+const DONE_MS = 5_000;
+const ERROR_MS = 4_500;
+const REFRESH_MS = 30_000;
+
+const hm = (mins: number | null | undefined) =>
+    mins == null ? "" : mins < 1 ? "under a minute" : mins >= 60 ? `${Math.floor(mins / 60)}h ${mins % 60}m` : `${mins} min`;
 
 /**
- * ProShifts Punch In: a shared tablet at the store. Staff type their personal 4-digit
- * PIN; nothing about anyone is shown except their first name and their own shift.
- * The PIN is kept in memory only for the "break or clock out?" choice, then cleared.
+ * ProShifts Punch In: the shared tablet at the store.
+ * 1. Everyone working here today, whoever starts closest to now first.
+ * 2. Tap your name: only the actions that fit where you are in your shift.
+ * 3. Your PIN confirms it's you. 4. A short message, then back to the list.
+ * Only first name + last initial, role and shift times are shown. The PIN never leaves
+ * this screen except in the punch request, and is cleared right after.
  */
 export default function KioskScreen() {
     const [session, setSession] = useState<Session | null>(null);
     const [setupError, setSetupError] = useState<string | null>(null);
+    const [people, setPeople] = useState<Person[] | null>(null);
+    const [listError, setListError] = useState(false);
+    const [screen, setScreen] = useState<Screen>({ kind: "list" });
     const [pin, setPin] = useState("");
     const [busy, setBusy] = useState(false);
-    const [result, setResult] = useState<Result | null>(null);
     const [now, setNow] = useState<Date | null>(null);
     const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+    // Digits typed so far, readable synchronously so a fast fourth tap can't send twice.
+    const pinRef = useRef("");
+    const sending = useRef(false);
+
+    const loadToday = useCallback(async () => {
+        try {
+            const r = await fetch("/api/kiosk/today", { cache: "no-store" });
+            if (!r.ok) throw new Error();
+            setPeople((await r.json()).people ?? []);
+            setListError(false);
+        } catch {
+            setListError(true);
+        }
+    }, []);
 
     useEffect(() => {
         fetch("/api/kiosk/session", { cache: "no-store" })
             .then(async (r) => (r.ok ? setSession(await r.json()) : setSetupError((await r.json().catch(() => ({}))).error ?? "This tablet isn't set up.")))
             .catch(() => setSetupError("Can't reach ProShifts right now."));
-        const first = setTimeout(() => setNow(new Date()), 0);
-        const t = setInterval(() => setNow(new Date()), 15_000);
-        return () => {
-            clearTimeout(first);
-            clearInterval(t);
-        };
+        const first = setTimeout(() => { setNow(new Date()); void loadToday(); }, 0);
+        const clock = setInterval(() => setNow(new Date()), 15_000);
+        const list = setInterval(() => void loadToday(), REFRESH_MS);
+        return () => { clearTimeout(first); clearInterval(clock); clearInterval(list); };
+    }, [loadToday]);
+
+    const go = useCallback((next: Screen, ms?: number) => {
+        clearTimeout(timer.current);
+        pinRef.current = "";
+        setPin("");
+        setScreen(next);
+        if (next.kind !== "list") {
+            timer.current = setTimeout(() => { setScreen({ kind: "list" }); setPin(""); }, ms ?? IDLE_MS);
+        }
+    }, []);
+    const home = useCallback(() => go({ kind: "list" }), [go]);
+    // A tap on the keypad only restarts the idle timer (keeps the digits typed so far).
+    const touch = useCallback(() => {
+        clearTimeout(timer.current);
+        timer.current = setTimeout(() => { setScreen({ kind: "list" }); setPin(""); }, IDLE_MS);
     }, []);
 
-    const reset = useCallback(() => {
-        clearTimeout(timer.current);
-        setResult(null);
-        setPin("");
-    }, []);
-
-    const show = useCallback((r: Result) => {
-        clearTimeout(timer.current);
-        setResult(r);
-        setPin("");
-        timer.current = setTimeout(reset, RESET_MS[r.kind]);
-    }, [reset]);
-
-    const send = useCallback(async (code: string, action = "auto") => {
+    const send = useCallback(async (person: Person, action: Action, code: string) => {
         setBusy(true);
         try {
             const res = await fetch("/api/kiosk/punch", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ pin: code, action }),
+                body: JSON.stringify({ user_id: person.user_id, action, pin: code }),
             });
             const body = await res.json().catch(() => ({}));
-            if (res.status === 429) return show({ kind: "error", message: "Too many tries. Wait a minute and try again." });
-            if (res.status === 423) return show({ kind: "error", message: body.error ?? "Locked for a few minutes.", locked: true });
-            if (!res.ok) return show({ kind: "error", message: body.error ?? "Something went wrong." });
-            const shift = body.shift ? `Shift: ${body.shift.start} – ${body.shift.end}` : undefined;
-            switch (body.status) {
-                case "choose":
-                    return show({ kind: "choose", name: body.first_name, pin: code });
-                case "clocked_in":
-                    return show({ kind: "done", tone: "success", title: `Welcome, ${body.first_name}!`, detail: `Clock-in successful.${shift ? `\n${shift}` : ""}\nHave a great shift!` });
-                case "clocked_out":
-                    return show({ kind: "done", tone: "success", title: `Bye, ${body.first_name}!`, detail: "Clock-out successful. Thanks for today." });
-                case "break_started":
-                    return show({ kind: "done", tone: "info", title: `Enjoy your break, ${body.first_name}`, detail: "Punch in again when you're back." });
-                case "break_ended":
-                    return show({ kind: "done", tone: "success", title: `Welcome back, ${body.first_name}`, detail: "Break ended." });
+            if (res.status === 429) return go({ kind: "error", message: "Too many tries. Wait a minute and try again." }, ERROR_MS);
+            if (res.status === 423) return go({ kind: "error", message: body.error ?? "Locked for a few minutes.", locked: true }, ERROR_MS);
+            if (!res.ok && body.code === "INVALID_PIN") {
+                return go({ kind: "pin", person, action, error: "That PIN didn't match. Try again." });
             }
-            show({ kind: "error", message: "Something went wrong." });
+            if (!res.ok) return go({ kind: "error", message: body.error ?? "Something went wrong." }, ERROR_MS);
+
+            const first = body.first_name ?? person.name.split(" ")[0];
+            const shift = body.shift ? `${body.shift.role ?? person.role ?? "Shift"} until ${body.shift.end}` : null;
+            switch (body.status) {
+                case "clocked_in":
+                    go({ kind: "done", tone: "success", title: `You're clocked in, ${first}`,
+                         lines: [body.time, shift, "Have a good shift."].filter(Boolean) as string[] }, DONE_MS);
+                    break;
+                case "break_started":
+                    go({ kind: "done", tone: "break", title: `Enjoy your break, ${first}`,
+                         lines: [`Started ${body.time}${body.break_minutes ? ` · ${body.break_minutes} min break` : ""}`,
+                                 "Tap your name and End break when you're back."] }, DONE_MS);
+                    break;
+                case "break_ended":
+                    go({ kind: "done", tone: "back", title: `Welcome back, ${first}`,
+                         lines: [body.break_length != null ? `Break was ${hm(body.break_length)}` : "", "You're back on the clock."].filter(Boolean) }, DONE_MS);
+                    break;
+                case "clocked_out":
+                    go({ kind: "done", tone: "bye", title: `Thanks, ${first}. See you next time`,
+                         lines: [`Clocked out ${body.time}${body.worked_minutes != null ? ` · ${hm(body.worked_minutes)} worked` : ""}`] }, DONE_MS);
+                    break;
+                default:
+                    go({ kind: "error", message: "Something went wrong." }, ERROR_MS);
+            }
+            void loadToday();
         } catch {
-            show({ kind: "error", message: "Can't reach ProShifts. Check the tablet's connection." });
+            go({ kind: "error", message: "Can't reach ProShifts. Check the tablet's connection." }, ERROR_MS);
         } finally {
             setBusy(false);
         }
-    }, [show]);
+    }, [go, loadToday]);
 
     const press = useCallback((d: string) => {
-        if (busy || result) return;
-        setPin((p) => {
-            const next = (p + d).slice(0, 4);
-            if (next.length === 4) void send(next);
-            return next;
-        });
-    }, [busy, result, send]);
+        if (busy || sending.current || screen.kind !== "pin") return;
+        const { person, action } = screen;
+        touch();
+        if (screen.error) setScreen({ kind: "pin", person, action });
+        const next = (pinRef.current + d).slice(0, 4);
+        pinRef.current = next;
+        setPin(next);
+        if (next.length === 4) {
+            sending.current = true;
+            void send(person, action, next).finally(() => { sending.current = false; pinRef.current = ""; });
+        }
+    }, [busy, screen, touch, send]);
 
-    // A hardware keyboard works too.
     useEffect(() => {
         function onKey(e: KeyboardEvent) {
             if (/^\d$/.test(e.key)) press(e.key);
-            else if (e.key === "Backspace") setPin((p) => p.slice(0, -1));
-            else if (e.key === "Escape") reset();
+            else if (e.key === "Backspace") { pinRef.current = pinRef.current.slice(0, -1); setPin(pinRef.current); }
+            else if (e.key === "Escape") home();
         }
         window.addEventListener("keydown", onKey);
         return () => window.removeEventListener("keydown", onKey);
-    }, [press, reset]);
+    }, [press, home]);
 
-    const time = now && session
-        ? now.toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: session.timezone })
-        : "";
+    const tz = session?.timezone;
+    const time = now && session ? now.toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: tz }) : "";
+    const date = now && session ? now.toLocaleDateString("en-CA", { weekday: "long", month: "short", day: "numeric", timeZone: tz }) : "";
 
     if (setupError) {
         return (
@@ -120,49 +186,93 @@ export default function KioskScreen() {
     }
 
     return (
-        <main className="flex min-h-dvh flex-col items-center justify-between bg-gradient-to-b from-primary/10 via-background to-background px-4 py-6 select-none">
+        <main className="flex min-h-dvh flex-col items-center bg-background px-4 py-6 select-none">
             <header className="text-center">
                 <p className="text-sm font-semibold uppercase tracking-[0.2em] text-primary">ProShifts</p>
-                <h1 className="mt-1 text-3xl font-bold text-foreground">Clock In / Out</h1>
+                <h1 className="mt-1 text-3xl font-bold text-foreground">
+                    {screen.kind === "list" ? "Who's clocking?" : "Clock in or out"}
+                </h1>
                 <p className="mt-1 text-sm text-muted-foreground" aria-live="polite">
-                    {session ? `${session.location ?? ""}${time ? ` · ${time}` : ""}` : "Loading…"}
+                    {session ? [session.location, date, time].filter(Boolean).join(" · ") : "Loading…"}
                 </p>
             </header>
 
-            <section className="flex w-full max-w-sm flex-1 flex-col items-center justify-center" aria-live="assertive">
-                {result?.kind === "done" ? (
-                    <div className="space-y-3 text-center" role="status">
-                        <CheckCircle2 className={cn("mx-auto size-16", result.tone === "success" ? "text-success" : "text-primary")} />
-                        <h2 className="text-3xl font-bold">{result.title}</h2>
-                        {result.detail && <p className="whitespace-pre-line text-lg text-muted-foreground">{result.detail}</p>}
-                    </div>
-                ) : result?.kind === "choose" ? (
-                    <div className="w-full space-y-4 text-center">
-                        <h2 className="text-2xl font-bold">Hi, {result.name}</h2>
-                        <p className="text-muted-foreground">You&apos;re on the clock. What would you like to do?</p>
-                        <div className="grid grid-cols-2 gap-3">
-                            <button disabled={busy} onClick={() => void send(result.pin, "break_start")}
-                                className="flex h-28 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-border bg-card text-lg font-semibold shadow-sm active:scale-[0.98]">
-                                <Coffee className="size-7 text-primary" /> Start break
-                            </button>
-                            <button disabled={busy} onClick={() => void send(result.pin, "clock_out")}
-                                className="flex h-28 flex-col items-center justify-center gap-2 rounded-2xl bg-primary text-lg font-semibold text-primary-foreground shadow-sm active:scale-[0.98]">
-                                <LogOut className="size-7" /> Clock out
-                            </button>
-                        </div>
-                        <button onClick={reset} className="text-sm text-muted-foreground underline">Cancel</button>
-                    </div>
-                ) : (
+            <section className="mt-6 flex w-full max-w-xl flex-1 flex-col" aria-live="assertive">
+                {screen.kind === "list" && (
                     <>
-                        <p className="text-lg font-medium text-foreground">Enter your PIN</p>
-                        <div className="my-5 flex gap-4" aria-label={`${pin.length} of 4 digits entered`}>
+                        <p className="mb-3 text-center text-base text-muted-foreground">Tap your name to start.</p>
+                        {people === null ? (
+                            <Loader2 className="mx-auto mt-10 size-7 animate-spin text-primary" aria-label="Loading" />
+                        ) : people.length === 0 ? (
+                            <p className="mt-10 text-center text-lg text-muted-foreground">
+                                {listError ? "Can't reach ProShifts right now. Check the tablet's connection." : "Nobody else is scheduled here today."}
+                            </p>
+                        ) : (
+                            <ul className="space-y-2" data-testid="kiosk-people">
+                                {people.map((p) => {
+                                    const st = STATUS[p.status](p);
+                                    return (
+                                        <li key={p.user_id}>
+                                            <button type="button" onClick={() => go({ kind: "actions", person: p })}
+                                                className="flex w-full items-center gap-4 rounded-2xl border border-border bg-card px-4 py-3 text-left shadow-sm transition-transform active:scale-[0.99] active:bg-primary/5">
+                                                <span className="flex size-12 shrink-0 items-center justify-center rounded-full bg-primary/10 text-lg font-semibold text-primary">
+                                                    {p.name.split(" ").map((w) => w[0]).join("").slice(0, 2)}
+                                                </span>
+                                                <span className="min-w-0 flex-1">
+                                                    <span className="block truncate text-lg font-semibold text-foreground">{p.name}</span>
+                                                    <span className="block truncate text-sm text-muted-foreground">
+                                                        {p.role ? `${p.role} · ` : ""}{p.start} – {p.end}
+                                                    </span>
+                                                </span>
+                                                <span className={cn("shrink-0 rounded-full px-3 py-1 text-sm font-medium", st.cls)}>{st.text}</span>
+                                                <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden />
+                                            </button>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
+                        <p className="mt-5 text-center text-sm text-muted-foreground">
+                            Not on the list? You&apos;re not scheduled here today. Ask your manager.
+                        </p>
+                    </>
+                )}
+
+                {screen.kind === "actions" && (
+                    <div className="mx-auto w-full max-w-md text-center">
+                        <h2 className="text-3xl font-bold">{screen.person.name}</h2>
+                        <p className="mt-1 text-muted-foreground">{STATUS[screen.person.status](screen.person).text}</p>
+                        <div className="mt-6 grid gap-3">
+                            {screen.person.options.map((a, i) => {
+                                const { label, sub, Icon } = ACTION[a];
+                                return (
+                                    <button key={a} type="button" onClick={() => go({ kind: "pin", person: screen.person, action: a })}
+                                        className={cn("flex h-24 items-center justify-center gap-4 rounded-2xl text-xl font-semibold shadow-sm transition-transform active:scale-[0.98]",
+                                            i === 0 ? "bg-primary text-primary-foreground" : "border-2 border-border bg-card text-foreground")}>
+                                        <Icon className="size-8" aria-hidden />
+                                        <span className="text-left">{label}<span className={cn("block text-sm font-normal", i === 0 ? "text-primary-foreground/80" : "text-muted-foreground")}>{sub}</span></span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                        <button type="button" onClick={home} className="mt-6 text-base text-muted-foreground underline">Not you? Back to the list</button>
+                    </div>
+                )}
+
+                {screen.kind === "pin" && (
+                    <div className="mx-auto flex w-full max-w-sm flex-col items-center">
+                        <p className="rounded-full bg-primary/10 px-4 py-1.5 text-sm font-medium text-primary">
+                            {ACTION[screen.action].verb} as {screen.person.name}
+                        </p>
+                        <p className="mt-4 text-lg font-medium text-foreground">Enter your 4-digit PIN</p>
+                        <div className="my-4 flex gap-4" aria-label={`${pin.length} of 4 digits entered`}>
                             {[0, 1, 2, 3].map((i) => (
                                 <span key={i} className={cn("size-5 rounded-full border-2 border-primary transition-colors", i < pin.length && "bg-primary")} />
                             ))}
                         </div>
-                        {result?.kind === "error" ? (
+                        {screen.error ? (
                             <p role="alert" data-testid="kiosk-error" className="mb-3 flex items-center gap-2 text-base font-medium text-destructive">
-                                {result.locked ? <Lock className="size-5" /> : <XCircle className="size-5" />} {result.message}
+                                <XCircle className="size-5" /> {screen.error}
                             </p>
                         ) : busy ? (
                             <Loader2 className="mb-3 size-6 animate-spin text-primary" aria-label="Checking" />
@@ -170,20 +280,41 @@ export default function KioskScreen() {
                             <div className="mb-3 h-6" />
                         )}
                         <div className="grid w-full grid-cols-3 gap-3" role="group" aria-label="PIN pad">
-                            {DIGITS.map((d) => (
-                                <PadKey key={d} onPress={() => press(d)} disabled={busy || !!result}>{d}</PadKey>
-                            ))}
-                            <PadKey onPress={reset} disabled={busy} small>Clear</PadKey>
-                            <PadKey onPress={() => press("0")} disabled={busy || !!result}>0</PadKey>
-                            <PadKey onPress={() => setPin((p) => p.slice(0, -1))} disabled={busy || !!result} small label="Delete last digit">
+                            {DIGITS.map((d) => <PadKey key={d} onPress={() => press(d)} disabled={busy}>{d}</PadKey>)}
+                            <PadKey onPress={home} disabled={busy} small>Cancel</PadKey>
+                            <PadKey onPress={() => press("0")} disabled={busy}>0</PadKey>
+                            <PadKey onPress={() => { pinRef.current = pinRef.current.slice(0, -1); setPin(pinRef.current); }} disabled={busy} small label="Delete last digit">
                                 <Delete className="mx-auto size-6" />
                             </PadKey>
                         </div>
-                    </>
+                        <p className="mt-4 text-center text-sm text-muted-foreground">No PIN yet? Set one in the ProShifts app: Me → Clock-in PIN.</p>
+                    </div>
+                )}
+
+                {screen.kind === "done" && (
+                    <div className="mx-auto mt-10 space-y-3 text-center" role="status">
+                        <div className={cn("mx-auto flex size-20 items-center justify-center rounded-full",
+                            screen.tone === "break" ? "bg-warning/15 text-warning" : screen.tone === "back" ? "bg-primary/10 text-primary" : "bg-success/15 text-success")}>
+                            {screen.tone === "break" ? <Coffee className="size-10" /> : screen.tone === "back" ? <Play className="size-10" /> :
+                             screen.tone === "bye" ? <Smile className="size-10" /> : <CheckCircle2 className="size-10" />}
+                        </div>
+                        <h2 className="text-3xl font-bold">{screen.title}</h2>
+                        {screen.lines.map((l, i) => <p key={i} className="text-lg text-muted-foreground">{l}</p>)}
+                    </div>
+                )}
+
+                {screen.kind === "error" && (
+                    <div className="mx-auto mt-10 space-y-3 text-center" role="alert" data-testid="kiosk-error">
+                        <div className="mx-auto flex size-20 items-center justify-center rounded-full bg-destructive/10 text-destructive">
+                            {screen.locked ? <Lock className="size-10" /> : <XCircle className="size-10" />}
+                        </div>
+                        <p className="text-xl font-semibold text-foreground">{screen.message}</p>
+                        <button type="button" onClick={home} className="text-base text-muted-foreground underline">Back to the list</button>
+                    </div>
                 )}
             </section>
 
-            <footer className="text-center text-xs text-muted-foreground">
+            <footer className="mt-6 text-center text-xs text-muted-foreground">
                 {session?.company ?? ""} · Your PIN is personal. Don&apos;t share it.
             </footer>
         </main>
@@ -198,7 +329,7 @@ function PadKey({ children, onPress, disabled, small, label }: { children: React
             disabled={disabled}
             aria-label={label}
             className={cn(
-                "h-20 rounded-2xl border border-border bg-card font-semibold text-foreground shadow-sm transition-transform active:scale-95 active:bg-primary/10 disabled:opacity-50 sm:h-24",
+                "h-20 rounded-2xl border border-border bg-card font-semibold text-foreground shadow-sm transition-transform active:scale-95 active:bg-primary/10 disabled:opacity-50",
                 small ? "text-base text-muted-foreground" : "text-3xl"
             )}
         >

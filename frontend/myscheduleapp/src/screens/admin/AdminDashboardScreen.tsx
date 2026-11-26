@@ -15,6 +15,7 @@ import { AuthContext } from '../../context/AuthContext';
 import { useNotifications } from '../../hooks/useNotifications';
 import { ShiftsAPI, AdminAPI, SwapsAPI, DropsAPI, TimeOffAPI } from '../../api/api';
 import StorePicker, { StoreOption } from '../../components/StorePicker';
+import BreaksNextCard from '../../components/admin/BreaksNextCard';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -285,6 +286,9 @@ export default function AdminDashboardScreen({ navigation }: any) {
                         <Ionicons name="chevron-forward" size={16} color={colors.warning} />
                     </Pressable>
                 )}
+
+                {/* Who should go on break next (suggestion) */}
+                <BreaksNextCard key={locationId ?? 0} locationId={locationId} />
 
                 {/* Tiles grid */}
                 <Text style={styles.sectionLabel}>Management</Text>

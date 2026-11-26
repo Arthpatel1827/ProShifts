@@ -403,6 +403,9 @@ export const AnalyticsAPI = {
             params: { location_id, period, start_date },
         }),
     // Hours & cost per employee for one store and week (week_start: any day of the week).
+    // "Breaks next" for the dashboard: who at this store should go on break first.
+    breaks: (location_id: number) =>
+        api.get('/admin/analytics/breaks', { params: { location_id } }),
     employees: (location_id: number, week_start: string) =>
         api.get('/admin/analytics/employees', { params: { location_id, week_start } }),
 };

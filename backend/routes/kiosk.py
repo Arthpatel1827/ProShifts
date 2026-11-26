@@ -112,6 +112,16 @@ def session():
     }), 200
 
 
+@router.get("/today")
+@limiter.limit("60 per minute", key_func=_device_key)
+def today():
+    """The start screen: who's working here today and what each of them can do now."""
+    dev = svc.device_for_token(request.headers.get("X-Kiosk-Token", ""))
+    if not dev:
+        return jsonify({"error": "This tablet isn't set up. Ask a manager."}), 401
+    return jsonify(svc.today_list(dev)), 200
+
+
 @router.post("/punch")
 @limiter.limit("12 per minute;150 per hour", key_func=_device_key)
 def punch():
@@ -120,7 +130,10 @@ def punch():
         return jsonify({"error": "This tablet isn't set up. Ask a manager."}), 401
     d = request.get_json(silent=True) or {}
     try:
-        return jsonify(svc.punch(dev, d.get("pin"), d.get("action") or "auto")), 200
+        user_id = d.get("user_id")
+        if user_id is not None and not str(user_id).isdigit():
+            return jsonify({"error": INVALID_PIN, "code": "INVALID_PIN"}), 400
+        return jsonify(svc.punch(dev, d.get("pin"), d.get("action") or "auto", user_id)), 200
     except KioskLocked as e:
         return _err(e, 423)
     except ValueError as e:

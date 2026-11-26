@@ -59,6 +59,9 @@ class Config:
     NVIDIA_NEMOTRON_REASONING = os.getenv("NVIDIA_NEMOTRON_REASONING", "false").lower() == "true"
     # Weekly hours after which overtime applies (varies by jurisdiction, e.g. 40 or 44).
     OVERTIME_WEEKLY_HOURS = float(os.getenv("OVERTIME_WEEKLY_HOURS", "40"))
+    # "Breaks next" on the manager dashboard: with no break scheduled on the shift, a break
+    # is due before this many hours of work in a row (Ontario: 30 min within 5 hours).
+    BREAK_DUE_AFTER_HOURS = float(os.getenv("BREAK_DUE_AFTER_HOURS", "5"))
 
     MAIL_SERVER = os.getenv("MAIL_SERVER", "smtp.gmail.com")
     MAIL_PORT = int(os.getenv("MAIL_PORT", "587"))

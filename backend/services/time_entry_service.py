@@ -144,7 +144,9 @@ class TimeEntryService:
 
     # ── Start break ───────────────────────────────────────────────────────────
     def start_break(self, *, user_id: int) -> BreakEntry:
-        active = self._get_active(user_id)
+        # Locked until commit: two taps arriving together (a double-tap on the tablet or the
+        # phone) wait for each other, so the second sees the first break and is refused.
+        active = self._get_active(user_id, lock=True)
         if not active:
             raise ValueError("You must be clocked in to take a break.")
 
@@ -173,7 +175,7 @@ class TimeEntryService:
 
     # ── End break ─────────────────────────────────────────────────────────────
     def end_break(self, *, user_id: int) -> BreakEntry:
-        active = self._get_active(user_id)
+        active = self._get_active(user_id, lock=True)
         if not active:
             raise ValueError("You are not clocked in.")
 
@@ -645,10 +647,9 @@ class TimeEntryService:
     # ── Private helpers ───────────────────────────────────────────────────────
 
     @staticmethod
-    def _get_active(user_id: int) -> Optional[TimeEntry]:
-        return TimeEntry.query.filter_by(
-            user_id=user_id, clock_out=None
-        ).first()
+    def _get_active(user_id: int, lock: bool = False) -> Optional[TimeEntry]:
+        q = TimeEntry.query.filter_by(user_id=user_id, clock_out=None)
+        return (q.with_for_update() if lock else q).first()
 
     @staticmethod
     def _approver_company(user_id: int) -> Company:

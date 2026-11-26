@@ -28,7 +28,7 @@ from datetime import datetime, timedelta
 from flask import current_app
 
 from extensions import db
-from models import Employment, KioskDevice, Location, Shift, ShiftAssignment
+from models import BreakEntry, Employment, KioskDevice, Location, Shift, ShiftAssignment, TimeEntry
 from services.time_entry_service import TimeEntryService
 from utils import timezones as tzu
 
@@ -179,14 +179,84 @@ class KioskService:
             "last_seen_at": dev.last_seen_at.isoformat() if dev.last_seen_at else None,
         }
 
+    # ── Today's list (the tablet's start screen) ──────────────────────────────
+    ACTIONS = {"not_started": ["clock_in"], "working": ["break_start", "clock_out"],
+               "on_break": ["break_end"]}
+
+    @staticmethod
+    def _short_name(user) -> str:
+        """"Riley C." — first name and last initial, all a shared screen needs."""
+        name = (user.display_name or user.username or "").strip() if user else ""
+        if "@" in name:
+            name = name.split("@")[0].replace(".", " ").title()
+        parts = name.split()
+        if not parts:
+            return "Team member"
+        return parts[0] if len(parts) == 1 else f"{parts[0]} {parts[-1][0].upper()}."
+
+    def _today(self, dev: KioskDevice):
+        """[(user, shift, status, since)] for everyone with a published shift at this
+        tablet's store today who hasn't finished it. One row per person: the shift they are
+        on, or the one nearest to now."""
+        loc = dev.location or Location.query.get(dev.location_id)
+        tz = tzu.location_tz(loc)
+        now = tzu.utc_now()
+        day_start, day_end = tzu.day_bounds(tz, tzu.local_today(tz))
+        shifts = (Shift.query.filter(Shift.location_id == dev.location_id, Shift.status == "published",
+                                     Shift.start_time < day_end, Shift.end_time > day_start).all())
+        candidates = {}
+        for s in shifts:
+            for a in s.assignments:
+                candidates.setdefault(a.user_id, []).append(s)
+
+        rows = []
+        for user_id, their_shifts in candidates.items():
+            active = TimeEntry.query.filter_by(user_id=user_id, clock_out=None).first()
+            if active and active.shift_id in {s.shift_id for s in their_shifts}:
+                shift = next(s for s in their_shifts if s.shift_id == active.shift_id)
+                brk = next((b for b in active.breaks if b.break_end is None), None)
+                status, since = ("on_break", brk.break_start) if brk else ("working", active.clock_in)
+            else:
+                done = {e.shift_id for e in TimeEntry.query.filter(
+                    TimeEntry.user_id == user_id, TimeEntry.clock_out.isnot(None),
+                    TimeEntry.shift_id.in_([s.shift_id for s in their_shifts])).all()}
+                open_ = [s for s in their_shifts
+                         if s.shift_id not in done and tzu.as_aware_utc(s.end_time) > now]
+                if not open_:
+                    continue          # finished (or missed) every shift here today: off the list
+                shift = min(open_, key=lambda s: abs((tzu.as_aware_utc(s.start_time) - now).total_seconds()))
+                status, since = "not_started", None
+            user = next(a.user for a in shift.assignments if a.user_id == user_id)
+            rows.append((user, shift, status, since))
+        # Whoever's start is closest to now first: the people about to walk up to the tablet.
+        rows.sort(key=lambda r: abs((tzu.as_aware_utc(r[1].start_time) - now).total_seconds()))
+        return rows
+
+    def today_list(self, dev: KioskDevice) -> dict:
+        loc = dev.location or Location.query.get(dev.location_id)
+        tz = tzu.location_tz(loc)
+        people = []
+        for user, shift, status, since in self._today(dev):
+            people.append({
+                "user_id": user.user_id,
+                "name": self._short_name(user),
+                "role": shift.role.name if shift.role else None,
+                "start": tzu.format_local_time(shift.start_time, tz),
+                "end": tzu.format_local_time(shift.end_time, tz),
+                "status": status,
+                "since": tzu.format_local_time(since, tz) if since else None,
+                "options": self.ACTIONS[status],
+            })
+        return {"people": people, "now": tzu.format_local_time(tzu.utc_now(), tz)}
+
     # ── Punch ─────────────────────────────────────────────────────────────────
-    def punch(self, dev: KioskDevice, pin: str, action: str = "auto") -> dict:
+    def punch(self, dev: KioskDevice, pin: str, action: str = "auto", user_id=None) -> dict:
         now = datetime.utcnow()
         if dev.locked_until and dev.locked_until > now:
             raise KioskLocked("Too many wrong PINs. Try again in a few minutes.")
         dev.last_seen_at = now
 
-        emp = self._identify(dev, pin)
+        emp = self._identify(dev, pin, user_id)
         if not emp:
             dev.failed_attempts = (dev.failed_attempts or 0) + 1
             if dev.failed_attempts >= MAX_FAILS:
@@ -204,6 +274,18 @@ class KioskService:
             first = first.split("@")[0]
         active = time_svc.get_active(emp.user_id)
         on_break = bool(active and any(b.break_end is None for b in active.breaks))
+
+        if user_id is not None:
+            # Chosen from the list: only the action that fits where they are in their shift.
+            row = next((r for r in self._today(dev) if r[0].user_id == emp.user_id), None)
+            allowed = self.ACTIONS[row[2]] if row else []
+            if action not in allowed:
+                raise ValueError({
+                    "clock_in": "You're already clocked in.",
+                    "clock_out": "You're not clocked in." if not active else "End your break first.",
+                    "break_start": "You're not clocked in." if not active else "You're already on a break.",
+                    "break_end": "You're not on a break.",
+                }.get(action, "Choose what you're doing."))
 
         if action == "auto":
             if not active:
@@ -240,28 +322,53 @@ class KioskService:
         else:
             raise ValueError("Unknown action")
         log.info("kiosk device %s: %s for user %s", dev.device_id, done, emp.user_id)
+        extra = {"time": tzu.format_local_time(tzu.utc_now(), tz)}
+        if done == "break_started":
+            extra["break_minutes"] = time_svc.get_clock_settings(emp.user_id).get("break_duration_mins")
+        elif done == "break_ended":
+            last = (BreakEntry.query.filter_by(entry_id=active.entry_id)
+                    .order_by(BreakEntry.break_start.desc()).first()) if active else None
+            extra["break_length"] = last.duration_minutes if last else None
+        elif done == "clocked_out":
+            ended = TimeEntry.query.get(active.entry_id)
+            extra["worked_minutes"] = ended.total_minutes if ended else None
         return {
+            **extra,
             "status": done,
             "first_name": first,
             # Only what the person needs; nothing else about them is shown on a shared screen.
             "shift": {
                 "start": tzu.format_local_time(shift.start_time, tz),
                 "end": tzu.format_local_time(shift.end_time, tz),
+                "role": shift.role.name if shift.role else None,
             } if shift else None,
         }
 
-    def _identify(self, dev: KioskDevice, pin: str):
+    def _identify(self, dev: KioskDevice, pin: str, user_id=None):
         pin = str(pin or "")
         if len(pin) != 4 or not pin.isdigit():
             return None
         loc = dev.location or Location.query.get(dev.location_id)
         if not loc:
             return None
-        # Active, at this tablet's location, in this company. Anything else = invalid.
-        return Employment.query.filter_by(
-            comp_id=loc.comp_id, location_id=dev.location_id, status="active",
-            kiosk_pin_hash=pin_hash(loc.comp_id, pin),
-        ).first()
+        # The PIN is the person's own within the company (it's the same on every job of
+        # theirs there). With a name picked from the list, it must be that person's PIN.
+        emps = Employment.query.filter_by(comp_id=loc.comp_id, status="active",
+                                          kiosk_pin_hash=pin_hash(loc.comp_id, pin)).all()
+        if user_id is not None:
+            emps = [e for e in emps if e.user_id == int(user_id)]
+        if not emps:
+            return None
+        # Works here, or has a shift here today (borrowed from another store). Prefer the
+        # job at this store.
+        here = next((e for e in emps if e.location_id == dev.location_id), None)
+        if here:
+            return here
+        scheduled = (ShiftAssignment.query.join(Shift, Shift.shift_id == ShiftAssignment.shift_id)
+                     .filter(ShiftAssignment.user_id == emps[0].user_id,
+                             Shift.location_id == dev.location_id, Shift.status == "published")
+                     .first())
+        return emps[0] if scheduled else None
 
     @staticmethod
     def _shift_to_clock_into(user_id, location_id, tz) -> Shift:

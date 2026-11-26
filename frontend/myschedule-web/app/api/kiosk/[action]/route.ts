@@ -3,8 +3,8 @@ import { cookies } from "next/headers";
 import { FLASK_URL } from "@/lib/auth/refresh";
 import { KIOSK_COOKIE } from "@/lib/auth/kiosk";
 
-// Only the two tablet endpoints; everything else needs a signed-in manager.
-const ALLOWED: Record<string, "GET" | "POST"> = { session: "GET", punch: "POST" };
+// Only the tablet endpoints; everything else needs a signed-in manager.
+const ALLOWED: Record<string, "GET" | "POST"> = { session: "GET", today: "GET", punch: "POST" };
 
 async function forward(req: NextRequest, action: string) {
     if (ALLOWED[action] !== req.method) return NextResponse.json({ error: "Not found" }, { status: 404 });

@@ -13,6 +13,12 @@ def get_analytics():
     return ctrl.get_analytics()
 
 
+@analytics_bp.get('/breaks')
+@jwt_required()
+def break_suggestions():
+    return ctrl.break_suggestions()
+
+
 @analytics_bp.get('/employees')
 @jwt_required()
 def employee_hours():
