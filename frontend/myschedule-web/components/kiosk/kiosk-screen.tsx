@@ -12,7 +12,18 @@ type Person = {
     user_id: number; name: string; role: string | null; start: string; end: string;
     status: "not_started" | "working" | "on_break"; since: string | null; options: Action[];
     has_pin?: boolean;
+    break?: { status: "overdue" | "due_soon" | "later" | "on_break"; due_at: string; minutes?: number | null } | null;
 };
+
+/** The break tag on a person's row (same suggestion as the manager's "Breaks next"). */
+function breakTag(p: Person): { text: string; cls: string } | null {
+    const b = p.break;
+    if (!b) return null;
+    if (b.status === "overdue") return { text: "Break overdue", cls: "bg-destructive/10 text-destructive" };
+    if (b.status === "due_soon") return { text: b.minutes && b.minutes > 0 ? `Break in ${b.minutes} min` : "Break now", cls: "bg-warning/15 text-warning" };
+    if (b.status === "on_break") return { text: `Back by ${b.due_at}`, cls: "bg-muted text-muted-foreground" };
+    return { text: `Break by ${b.due_at}`, cls: "bg-muted text-muted-foreground" };
+}
 type Screen =
     | { kind: "list" }
     | { kind: "actions"; person: Person }
@@ -53,6 +64,31 @@ const hm = (mins: number | null | undefined) =>
 export default function KioskScreen() {
     const [session, setSession] = useState<Session | null>(null);
     const [setupError, setSetupError] = useState<string | null>(null);
+    const [code, setCode] = useState("");
+    const [codeError, setCodeError] = useState<string | null>(null);
+    const [codeBusy, setCodeBusy] = useState(false);
+
+    const redeem = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setCodeError(null);
+        if (code.replace(/[^A-Za-z0-9]/g, "").length !== 8) return setCodeError("Enter the 8-character code.");
+        setCodeBusy(true);
+        try {
+            const r = await fetch("/api/kiosk/setup", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code }),
+            });
+            const body = await r.json().catch(() => ({}));
+            if (!r.ok) {
+                setCodeError(r.status === 429 ? "Too many tries. Wait a minute and try again." : body.error ?? "That code isn't valid.");
+                return;
+            }
+            window.location.replace("/kiosk");
+        } catch {
+            setCodeError("Can't reach ProShifts right now.");
+        } finally {
+            setCodeBusy(false);
+        }
+    };
     const [people, setPeople] = useState<Person[] | null>(null);
     const [listError, setListError] = useState(false);
     const [screen, setScreen] = useState<Screen>({ kind: "list" });
@@ -185,11 +221,33 @@ export default function KioskScreen() {
     const date = now && session ? now.toLocaleDateString("en-CA", { weekday: "long", month: "short", day: "numeric", timeZone: tz }) : "";
 
     if (setupError) {
+        // Not set up yet: a manager types a one-time code from their own phone or computer,
+        // so nobody ever signs in on the shared tablet.
         return (
             <main className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-background p-6 text-center">
                 <Lock className="size-10 text-muted-foreground" />
-                <h1 className="text-2xl font-semibold">ProShifts Punch In</h1>
-                <p className="max-w-sm text-muted-foreground">{setupError} A manager can set it up from Settings → Punch-in tablets.</p>
+                <h1 className="text-2xl font-semibold">Set up this tablet</h1>
+                <p className="max-w-md text-muted-foreground">
+                    Managers: in ProShifts on your own phone or computer, go to Settings → Punch-in tablets and
+                    tap <b>Get setup code</b>. Then type the code here. Nobody signs in on this tablet.
+                </p>
+                <form onSubmit={redeem} className="mt-2 flex w-full max-w-sm flex-col items-center gap-3">
+                    <input
+                        value={code}
+                        onChange={(e) => { setCode(e.target.value.toUpperCase().slice(0, 9)); setCodeError(null); }}
+                        placeholder="ABCD-EFGH"
+                        aria-label="Setup code"
+                        autoCapitalize="characters"
+                        autoComplete="off"
+                        spellCheck={false}
+                        className="h-16 w-full rounded-2xl border border-border bg-card text-center font-mono text-3xl tracking-[0.25em] outline-none focus:border-primary"
+                    />
+                    {codeError && <p role="alert" className="text-sm font-medium text-destructive">{codeError}</p>}
+                    <button type="submit" disabled={codeBusy}
+                        className="h-14 w-full rounded-2xl bg-primary text-lg font-semibold text-primary-foreground disabled:opacity-60">
+                        {codeBusy ? "Setting up…" : "Set up tablet"}
+                    </button>
+                </form>
             </main>
         );
     }
@@ -210,6 +268,21 @@ export default function KioskScreen() {
                 {screen.kind === "list" && (
                     <>
                         <p className="mb-3 text-center text-base text-muted-foreground">Tap your name to start.</p>
+                        {(() => {
+                            const due = (people ?? []).filter((p) => p.break && (p.break.status === "overdue" || p.break.status === "due_soon"));
+                            if (!due.length) return null;
+                            return (
+                                <p className="mb-3 flex flex-wrap items-center justify-center gap-x-2 gap-y-1 rounded-xl bg-warning/10 px-4 py-2 text-sm text-foreground" data-testid="kiosk-breaks-next">
+                                    <Coffee className="size-4 text-warning" aria-hidden />
+                                    <span className="font-semibold">Breaks next:</span>
+                                    {due.map((p, i) => (
+                                        <span key={p.user_id}>
+                                            {p.name} ({p.break!.status === "overdue" ? "overdue" : breakTag(p)!.text.replace("Break ", "")}){i < due.length - 1 ? "," : ""}
+                                        </span>
+                                    ))}
+                                </p>
+                            );
+                        })()}
                         {people === null ? (
                             <Loader2 className="mx-auto mt-10 size-7 animate-spin text-primary" aria-label="Loading" />
                         ) : people.length === 0 ? (
@@ -237,6 +310,11 @@ export default function KioskScreen() {
                                                     <span className="block truncate text-sm text-muted-foreground">
                                                         {p.role ? `${p.role} · ` : ""}{p.start} – {p.end}
                                                     </span>
+                                                    {breakTag(p) && (
+                                                        <span className={cn("mt-1 inline-block rounded-full px-2 py-0.5 text-xs font-medium", breakTag(p)!.cls)}>
+                                                            {breakTag(p)!.text}
+                                                        </span>
+                                                    )}
                                                 </span>
                                                 <span className={cn("shrink-0 rounded-full px-3 py-1 text-sm font-medium", st.cls)}>{st.text}</span>
                                                 <ChevronRight className="size-5 shrink-0 text-muted-foreground" aria-hidden />

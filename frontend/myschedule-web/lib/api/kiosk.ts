@@ -29,6 +29,11 @@ export async function setUpThisDeviceAsKiosk(locationId: number, name: string): 
     if (!res.ok) throw new Error("Couldn't set up this tablet.");
 }
 
+/** A one-time code (10 minutes) to type on the tablet, so nobody signs in on the tablet. */
+export async function createTabletSetupCode(locationId: number, name: string): Promise<{ code: string; expires_in_minutes: number }> {
+    return api.post<{ code: string; expires_in_minutes: number }>("/kiosk/setup-codes", { location_id: locationId, name });
+}
+
 /** Managers reset a forgotten personal PIN; they never see it. */
 export async function resetStaffPin(userId: number): Promise<void> {
     await api.delete(`/kiosk/pin/${userId}`);

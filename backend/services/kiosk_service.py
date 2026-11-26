@@ -30,7 +30,8 @@ from datetime import datetime, timedelta
 from flask import current_app
 
 from extensions import db
-from models import BreakEntry, Employment, KioskDevice, Location, Shift, ShiftAssignment, TimeEntry
+from models import (BreakEntry, Employment, KioskDevice, KioskSetupCode, Location, Shift,
+                    ShiftAssignment, TimeEntry)
 from services.time_entry_service import TimeEntryService
 from utils import timezones as tzu
 
@@ -180,6 +181,47 @@ class KioskService:
         log.info("kiosk device %s created at location %s by user %s", dev.device_id, location_id, manager_user_id)
         return dev, token  # the token is shown once, to the tablet
 
+    # ── Setup codes: set a tablet up without signing in on it ────────────────
+    CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I/L
+    CODE_MINUTES = 10
+
+    @staticmethod
+    def _norm_code(code) -> str:
+        return "".join(ch for ch in str(code or "").upper() if ch.isalnum())
+
+    def create_setup_code(self, *, manager_user_id: int, location_id: int, name: str) -> dict:
+        """A one-time code (10 minutes) the manager types on the tablet. Only managers of
+        that store; the code is stored hashed and never logged."""
+        from services.rbac_service import APPROVER_ROLES, require_location_role
+        require_location_role(manager_user_id, location_id, APPROVER_ROLES)
+        raw = "".join(secrets.choice(self.CODE_ALPHABET) for _ in range(8))
+        now = datetime.utcnow()
+        db.session.add(KioskSetupCode(
+            code_hash=_token_hash(raw), location_id=location_id,
+            name=(name or "").strip()[:60] or "Punch-in tablet", created_by=manager_user_id,
+            created_at=now, expires_at=now + timedelta(minutes=self.CODE_MINUTES)))
+        db.session.commit()
+        log.info("kiosk setup code made for location %s by user %s", location_id, manager_user_id)
+        return {"code": f"{raw[:4]}-{raw[4:]}", "expires_in_minutes": self.CODE_MINUTES}
+
+    def redeem_setup_code(self, code) -> tuple:
+        """The tablet's side: a valid, unused, unexpired code becomes a device + token.
+        Anything else is the same error, so codes can't be probed."""
+        raw = self._norm_code(code)
+        now = datetime.utcnow()
+        row = (KioskSetupCode.query.filter_by(code_hash=_token_hash(raw)).with_for_update().first()
+               if len(raw) == 8 else None)
+        if not row or row.used_at or row.expires_at < now:
+            raise ValueError("That code isn't valid. Get a new one from Settings → Punch-in tablets.")
+        row.used_at = now
+        token = secrets.token_urlsafe(32)
+        dev = KioskDevice(location_id=row.location_id, name=row.name, token_hash=_token_hash(token),
+                          created_by=row.created_by)
+        db.session.add(dev)
+        db.session.commit()
+        log.info("kiosk device %s set up with a code at location %s", dev.device_id, row.location_id)
+        return dev, token
+
     def list_devices(self, *, manager_user_id: int, location_id: int):
         from services.rbac_service import APPROVER_ROLES, require_location_role
         require_location_role(manager_user_id, location_id, APPROVER_ROLES)
@@ -276,6 +318,10 @@ class KioskService:
             Employment.user_id.in_([u.user_id for u, *_ in rows] or [0]),
             Employment.comp_id == loc.comp_id, Employment.status == "active",
             Employment.kiosk_pin_hash.isnot(None)).all()}
+        # Same suggestions as the manager dashboard's "Breaks next".
+        from services.break_suggestion_service import break_suggestions
+        breaks = {b["user_id"]: {"status": b["status"], "due_at": b["due_at"], "minutes": b.get("minutes")}
+                  for b in break_suggestions(dev.location_id)["people"]}
         for user, shift, status, since in rows:
             people.append({
                 "user_id": user.user_id,
@@ -288,6 +334,7 @@ class KioskService:
                 "options": self.ACTIONS[status],
                 # No PIN yet: the tablet asks a manager to approve with their own PIN.
                 "has_pin": user.user_id in with_pin,
+                "break": breaks.get(user.user_id),
             })
         return {"people": people, "now": tzu.format_local_time(tzu.utc_now(), tz)}
 

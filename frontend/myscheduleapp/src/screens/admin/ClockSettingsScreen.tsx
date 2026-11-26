@@ -8,7 +8,8 @@ import { SafeAreaView }      from 'react-native-safe-area-context';
 import { Ionicons }          from '@expo/vector-icons';
 import * as ExpoLocation     from 'expo-location';
 import { colors }            from '../../theme/colors';
-import { TimeEntryAPI, AdminAPI } from '../../api/api';
+import { TimeEntryAPI, AdminAPI, KioskAPI } from '../../api/api';
+import { describeApiError } from '../../utils/apiError';
 
 type ClockSettings = {
     clock_in_method:      string;
@@ -42,6 +43,23 @@ export default function ClockSettingsScreen({ navigation }: any) {
     const [locLngInputs, setLocLngInputs] = useState<Record<number, string>>({});
     const [detectingLoc, setDetectingLoc] = useState<number | null>(null);
     const [savingCoords, setSavingCoords] = useState<number | null>(null);
+    // One-time tablet setup codes, per store: { code, until }
+    const [tabletCodes, setTabletCodes] = useState<Record<number, { code: string; until: string }>>({});
+    const [codeBusy, setCodeBusy] = useState<number | null>(null);
+
+    const getTabletCode = async (loc: LocationItem) => {
+        setCodeBusy(loc.id);
+        try {
+            const { data } = await KioskAPI.setupCode(loc.id, `${loc.name} tablet`);
+            const until = new Date(Date.now() + (data.expires_in_minutes ?? 10) * 60_000)
+                .toLocaleTimeString('en-CA', { hour: 'numeric', minute: '2-digit' });
+            setTabletCodes(prev => ({ ...prev, [loc.id]: { code: data.code, until } }));
+        } catch (e) {
+            Alert.alert("Couldn't make a setup code", describeApiError(e, 'Please try again.'));
+        } finally {
+            setCodeBusy(null);
+        }
+    };
 
     const fetchSettings = useCallback(async () => {
         try {
@@ -308,6 +326,35 @@ export default function ClockSettingsScreen({ navigation }: any) {
                     </View>
                 </View>
 
+                {/* Punch-in tablets: set one up without signing in on it */}
+                <View style={styles.card}>
+                    <Text style={styles.cardTitle}>Punch-in tablets</Text>
+                    <Text style={styles.cardSub}>
+                        On the store tablet, open ProShifts in the browser at /kiosk and type the code. It works once, for 10 minutes. Nobody signs in on the tablet.
+                    </Text>
+                    {locations.map(loc => {
+                        const c = tabletCodes[loc.id];
+                        return (
+                            <View key={loc.id} style={styles.tabletRow}>
+                                <View style={{ flex: 1 }}>
+                                    <Text style={styles.switchLabel}>{loc.name}</Text>
+                                    {c ? (
+                                        <>
+                                            <Text style={styles.tabletCode} selectable>{c.code}</Text>
+                                            <Text style={styles.switchSub}>Valid until {c.until}</Text>
+                                        </>
+                                    ) : null}
+                                </View>
+                                <Pressable style={styles.tabletBtn} onPress={() => getTabletCode(loc)} disabled={codeBusy === loc.id}>
+                                    {codeBusy === loc.id
+                                        ? <ActivityIndicator size="small" color={colors.primary} />
+                                        : <Text style={styles.tabletBtnText}>{c ? 'New code' : 'Get setup code'}</Text>}
+                                </Pressable>
+                            </View>
+                        );
+                    })}
+                </View>
+
                 {/* Summary */}
                 <View style={styles.summaryCard}>
                     <Text style={styles.summaryTitle}>Current Configuration</Text>
@@ -348,6 +395,10 @@ const styles = StyleSheet.create({
         shadowColor: '#000', shadowOpacity: 0.03, shadowRadius: 4, elevation: 1,
     },
     cardTitle:  { fontSize: 16, fontWeight: '700', color: colors.text, marginBottom: 4 },
+    tabletRow:  { flexDirection: 'row', alignItems: 'center', gap: 12, paddingVertical: 10, borderTopWidth: 1, borderTopColor: '#F3F3F3' },
+    tabletCode: { fontSize: 24, fontWeight: '800', letterSpacing: 3, color: colors.text, marginTop: 4 },
+    tabletBtn:  { borderWidth: 1, borderColor: colors.primary, borderRadius: 999, paddingHorizontal: 14, paddingVertical: 8, minWidth: 110, alignItems: 'center' },
+    tabletBtnText: { color: colors.primary, fontWeight: '700', fontSize: 13 },
     cardSub:    { fontSize: 13, color: colors.gray, marginBottom: 14 },
     fieldLabel: { fontSize: 13, fontWeight: '600', color: colors.text, marginBottom: 8 },
     methodOption: {

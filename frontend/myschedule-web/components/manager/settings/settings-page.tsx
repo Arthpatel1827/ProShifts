@@ -11,7 +11,7 @@ import { useToast } from "@/components/ui/toast";
 import { updateLocationCoords } from "@/lib/api/locations";
 import { generatePin, getClockSettings, updateClockSettings } from "@/lib/api/settings";
 import { useQuery } from "@/lib/hooks/use-query";
-import { listKioskDevices, removeKioskDevice, setUpThisDeviceAsKiosk } from "@/lib/api/kiosk";
+import { createTabletSetupCode, listKioskDevices, removeKioskDevice, setUpThisDeviceAsKiosk } from "@/lib/api/kiosk";
 import { formatDate, formatTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ClockInMethod, ClockSettings } from "@/lib/types";
@@ -413,12 +413,28 @@ function TabletsCard({ locationId, locationName, readOnly, required }: { locatio
     const devices = useQuery(readOnly ? null : ["kiosk-devices", locationId], () => listKioskDevices(locationId));
     const [busy, setBusy] = useState(false);
     const [removing, setRemoving] = useState<number | null>(null);
+    const [setupCode, setSetupCode] = useState<{ code: string; until: string } | null>(null);
+
+    async function getCode() {
+        setBusy(true);
+        try {
+            const r = await createTabletSetupCode(locationId, `${locationName} tablet`);
+            const until = new Date(Date.now() + r.expires_in_minutes * 60_000)
+                .toLocaleTimeString("en-CA", { hour: "numeric", minute: "2-digit" });
+            setSetupCode({ code: r.code, until });
+        } catch (err) {
+            toast.error("Couldn't make a setup code", err instanceof Error ? err.message : undefined);
+        } finally {
+            setBusy(false);
+        }
+    }
 
     async function setUpHere() {
         setBusy(true);
         try {
             await setUpThisDeviceAsKiosk(locationId, `${locationName} tablet`);
-            // A full page load: nothing from the manager's session stays on the shared tablet.
+            // You're signed out of this browser now (it's the shared tablet). A full page load
+            // so nothing from your session stays in memory either.
             window.location.replace("/kiosk");
         } catch (err) {
             toast.error("Couldn't set up this device", err instanceof Error ? err.message : undefined);
@@ -472,11 +488,28 @@ function TabletsCard({ locationId, locationName, readOnly, required }: { locatio
                     </ul>
                 )}
                 {!readOnly && (
-                    <div className="flex flex-wrap items-center gap-3">
-                        <Button onClick={setUpHere} disabled={busy}>
-                            <Tablet /> {busy ? "Setting up…" : "Use this device as the punch-in tablet"}
-                        </Button>
-                        <span className="text-xs text-muted-foreground">Open this page on the store tablet and press the button. You can sign out afterwards; the tablet keeps working.</span>
+                    <div className="space-y-3">
+                        <div className="rounded-md border border-border p-3">
+                            <p className="text-sm font-medium">Set up a tablet without signing in on it</p>
+                            <p className="mt-1 text-xs text-muted-foreground">
+                                On the tablet, open <span className="font-mono">/kiosk</span> on this site and type the code. It works once, for 10 minutes.
+                            </p>
+                            {setupCode ? (
+                                <div className="mt-2 flex flex-wrap items-baseline gap-3" data-testid="tablet-setup-code">
+                                    <span className="font-mono text-2xl font-semibold tracking-widest">{setupCode.code}</span>
+                                    <span className="text-xs text-muted-foreground">valid until {setupCode.until}</span>
+                                    <Button variant="ghost" size="sm" onClick={getCode} disabled={busy}>New code</Button>
+                                </div>
+                            ) : (
+                                <Button className="mt-2" onClick={getCode} disabled={busy}><KeyRound /> Get setup code</Button>
+                            )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-3">
+                            <Button variant="secondary" onClick={setUpHere} disabled={busy}>
+                                <Tablet /> {busy ? "Setting up…" : "Use this device as the punch-in tablet"}
+                            </Button>
+                            <span className="text-xs text-muted-foreground">Only on the tablet itself: you&apos;re signed out of it right away.</span>
+                        </div>
                     </div>
                 )}
             </div>

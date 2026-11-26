@@ -270,7 +270,7 @@ def test_today_lists_who_works_here_nearest_start_first(app, client, world):
     sam = people[0]
     assert sam["name"] == "Sam S." and sam["status"] == "not_started" and sam["options"] == ["clock_in"]
     assert sam["start"] and sam["end"] and sam["role"] is None
-    assert set(sam) == {"user_id", "name", "role", "start", "end", "status", "since", "options", "has_pin"}
+    assert set(sam) == {"user_id", "name", "role", "start", "end", "status", "since", "options", "has_pin", "break"}
     assert sam["has_pin"] is False
     assert client.get("/kiosk/today", headers={"X-Kiosk-Token": "nope"}).status_code == 401
 
@@ -442,3 +442,51 @@ def test_a_manager_reset_clears_the_readable_copy_too(app, client, world):
     with app.app_context():
         assert all(e.kiosk_pin_encrypted is None for e in Employment.query.filter_by(user_id=world.staff_a))
     assert client.get("/kiosk/pin/reveal", headers=world.headers(world.staff_a)).status_code == 404
+
+
+# ── Setup codes: no manager login on the tablet ──────────────────────────────
+def test_a_setup_code_turns_a_signed_out_tablet_into_the_punch_screen(app, client, world):
+    r = client.post("/kiosk/setup-codes", headers=world.headers(world.manager_a),
+                    json={"location_id": world.loc_a, "name": "Front counter"})
+    assert r.status_code == 201
+    code = r.get_json()["code"]
+    assert len(code) == 9 and code[4] == "-" and r.get_json()["expires_in_minutes"] == 10
+    # The tablet: no Authorization header at all. Lower case and no dash are fine too.
+    r = client.post("/kiosk/redeem", json={"code": code.replace("-", "").lower()})
+    assert r.status_code == 201, r.get_json()
+    token = r.get_json()["token"]
+    assert client.get("/kiosk/session", headers={"X-Kiosk-Token": token}).get_json()["location"] == "Downtown"
+    # One use only.
+    assert client.post("/kiosk/redeem", json={"code": code}).status_code == 400
+    with app.app_context():
+        from models import KioskSetupCode
+        row = KioskSetupCode.query.one()
+        assert row.used_at and code.replace("-", "") not in row.code_hash
+
+
+def test_setup_codes_expire_and_only_managers_make_them(app, client, world):
+    assert client.post("/kiosk/setup-codes", headers=world.headers(world.staff_a),
+                       json={"location_id": world.loc_a}).status_code == 403
+    assert client.post("/kiosk/setup-codes", headers=world.headers(world.manager_a),
+                       json={"location_id": world.loc_b}).status_code == 403
+    code = client.post("/kiosk/setup-codes", headers=world.headers(world.manager_a),
+                       json={"location_id": world.loc_a}).get_json()["code"]
+    with app.app_context():
+        from models import KioskSetupCode
+        KioskSetupCode.query.one().expires_at = datetime.utcnow() - timedelta(seconds=1)
+        db.session.commit()
+    r = client.post("/kiosk/redeem", json={"code": code})
+    assert r.status_code == 400 and "isn't valid" in r.get_json()["error"]
+    assert client.post("/kiosk/redeem", json={"code": "ABCD-EFGH"}).status_code == 400
+
+
+def test_the_tablet_list_shows_who_is_due_a_break(app, client, world):
+    from models import TimeEntry as TE
+    start = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=6)
+    sid = world.shift(world.loc_a, start, hours=9, assign=[world.staff_a], status="published")
+    with app.app_context():
+        db.session.add(TE(user_id=world.staff_a, shift_id=sid, clock_in=start))
+        db.session.commit()
+    token = tablet(client, world)
+    sam = today(client, token)[0]
+    assert sam["status"] == "working" and sam["break"]["status"] == "overdue"

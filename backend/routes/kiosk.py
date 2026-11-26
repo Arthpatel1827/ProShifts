@@ -86,6 +86,32 @@ def create_device():
         return _err(e, 403)
 
 
+@router.post("/setup-codes")
+@jwt_required()
+@limiter.limit("20 per hour")
+def create_setup_code():
+    """A manager, on their own phone or computer: a one-time code to type on the tablet."""
+    d = request.get_json(silent=True) or {}
+    try:
+        return jsonify(svc.create_setup_code(manager_user_id=int(get_jwt_identity()),
+                                             location_id=int(d.get("location_id") or 0),
+                                             name=d.get("name"))), 201
+    except PermissionError as e:
+        return _err(e, 403)
+
+
+@router.post("/redeem")
+@limiter.limit("10 per minute;30 per hour")
+def redeem_setup_code():
+    """The tablet, signed in as nobody: trade a setup code for the device token."""
+    d = request.get_json(silent=True) or {}
+    try:
+        dev, token = svc.redeem_setup_code(d.get("code"))
+    except ValueError as e:
+        return _err(e, 400)
+    return jsonify({"device": svc.serialize_device(dev), "token": token}), 201
+
+
 @router.get("/devices")
 @jwt_required()
 def list_devices():

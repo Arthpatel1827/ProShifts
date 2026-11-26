@@ -649,7 +649,14 @@ class TimeEntryService:
     @staticmethod
     def _get_active(user_id: int, lock: bool = False) -> Optional[TimeEntry]:
         q = TimeEntry.query.filter_by(user_id=user_id, clock_out=None)
-        return (q.with_for_update() if lock else q).first()
+        if not lock:
+            return q.first()
+        # Locked until commit, and re-read: anything this request loaded before taking the
+        # lock (its breaks included) may already be out of date.
+        entry = q.with_for_update().populate_existing().first()
+        if entry is not None:
+            db.session.expire(entry, ["breaks"])
+        return entry
 
     @staticmethod
     def _approver_company(user_id: int) -> Company:

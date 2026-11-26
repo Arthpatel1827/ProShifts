@@ -208,6 +208,9 @@ export const KioskAPI = {
     // Your own PIN only (profile → Show). Never anyone else's.
     revealPin: () => api.get('/kiosk/pin/reveal'),
     setPin: (pin: string, confirm: string) => api.put('/kiosk/pin', { pin, confirm }),
+    // Managers: a one-time code (10 min) to type on the store tablet, so nobody signs in on it.
+    setupCode: (location_id: number, name: string) =>
+        api.post('/kiosk/setup-codes', { location_id, name }),
 };
 
 // ── Swaps API ──────────────────────────────────────────────────────────────────

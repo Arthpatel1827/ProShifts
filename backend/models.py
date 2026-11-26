@@ -366,6 +366,21 @@ class KioskDevice(db.Model):
     location = db.relationship("Location")
 
 
+class KioskSetupCode(db.Model):
+    """A one-time code a manager makes on their own phone or computer and types on the
+    tablet, so the tablet never needs anyone's login. Stored hashed; 10 minutes; one use."""
+    __tablename__ = "kiosk_setup_code"
+
+    code_id     = db.Column(BigInteger, primary_key=True)
+    code_hash   = db.Column(db.String(64), nullable=False, unique=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False)
+    name        = db.Column(Text, nullable=False)
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at  = db.Column(DateTime, nullable=False)
+    used_at     = db.Column(DateTime, nullable=True)
+
+
 # ── 14. OnboardingInvite ──────────────────────────────────────────────────────
 class OnboardingInvite(db.Model):
     __tablename__ = "onboarding_invite"
