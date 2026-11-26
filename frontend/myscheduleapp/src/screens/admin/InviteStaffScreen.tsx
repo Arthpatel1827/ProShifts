@@ -17,6 +17,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons }     from '@expo/vector-icons';
 import { useQuery, useMutation } from '@apollo/client/react';
+import { inviteOutcome } from '../../utils/inviteOutcome';
 import { colors }       from '../../theme/colors';
 import {
     MY_LOCATIONS_QUERY,
@@ -28,7 +29,7 @@ import {
 type Location = { id: number; name: string };
 type MyLocationsQueryData = { myLocations: Location[] };
 type SendInviteData = {
-    sendOnboardingInvite: { inviteId: number; email: string };
+    sendOnboardingInvite: { inviteId: number; email: string; emailSent: boolean; tempPassword: string | null };
 };
 type SendInviteVars = {
     email:      string;
@@ -69,19 +70,16 @@ export default function InviteStaffScreen({ navigation }: any) {
 
         setSubmitting(true);
         try {
-            await sendInvite({
+            const { data } = await sendInvite({
                 variables: {
                     email:      email.trim().toLowerCase(),
                     locationId: selectedLocation.id,
                     position:   position.trim() || null,
                 },
             });
-
-            Alert.alert(
-                'Invite sent ✓',
-                `An email with login details has been sent to ${email.trim()}.`,
-                [{ text: 'OK', onPress: () => navigation.goBack() }]
-            );
+            const result = data?.sendOnboardingInvite;
+            const { title, body } = inviteOutcome(email.trim(), result);
+            Alert.alert(title, body, [{ text: 'OK', onPress: () => navigation.goBack() }]);
             setEmail('');
             setPosition('Staff');
         } catch (err: any) {

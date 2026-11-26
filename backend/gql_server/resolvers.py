@@ -375,14 +375,19 @@ def resolve_send_onboarding_invite(
     from services.onboarding_service import OnboardingService
     svc = OnboardingService()
     try:
-        invite, invited_user, _sent, _temp = svc.create_invite(
+        invite, invited_user, email_sent, temp_password = svc.create_invite(
             company=emp.company,
             location=emp.location,
             email=email,
             position=position or "Staff",
         )
         db.session.refresh(invite)
-        return {"inviteId": invite.form_id, "email": invite.email}
+        # Field names are snake_case here: the schema uses snake_case_fallback_resolvers, which
+        # look up inviteId as "invite_id" (a camelCase key came back null and broke the reply).
+        # Same rule as the REST invite: the temporary password goes back to the manager only
+        # when it could not be emailed, so the new employee can still sign in.
+        return {"invite_id": invite.form_id, "email": invite.email, "email_sent": bool(email_sent),
+                "temp_password": None if email_sent else temp_password}
     except ValueError as e:
         raise GraphQLError(str(e))
     except Exception as e:
