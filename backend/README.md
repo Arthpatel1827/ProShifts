@@ -75,6 +75,13 @@ file is not tracked by git, so pulling never updates it). Change the three Redis
 `127.0.0.1`, or delete them to use the built-in defaults, and restart. Docker is unaffected:
 the compose file sets `redis://redis:6379/...` itself.
 
+### Demo data for local testing
+
+`python -m scripts.dev_data fresh` (run from `backend/` with the server's `.env`; in Docker see the
+root README) erases the database after you type its name, then loads a demo business through the
+app's own services. `reset` only erases; `seed` only loads, into an empty database. It never runs
+on its own, and the demo password is typed at a hidden prompt, never printed.
+
 ### Timezones
 
 Each location's `timezone` (an IANA name such as `America/Toronto`, editable via

@@ -58,6 +58,26 @@ editing `.env`, apply it with `docker compose up -d`.
 [build.nvidia.com](https://build.nvidia.com)) and run `docker compose up -d`. Without it the AI
 screens say "AI isn't configured on this server". AI answers can take 10–60 s.
 
+**Starting over with demo data (development only).** `backend/scripts/dev_data.py` erases the
+database and loads a clearly labelled demo business, so every screen has something in it:
+
+```bash
+docker compose build api                                  # once after pulling, so the image has the script
+docker compose run --rm api python -m scripts.dev_data fresh
+```
+
+It shows what the database holds, then continues only if you type the database name. It then asks
+for your email (it becomes the owner account, so you can try *Forgot password* with a real
+address) and a password, typed at a hidden prompt and used for every demo account; the password is
+never printed or stored in clear. You get "Demo Cafe" in New York time with 8 staff (Manager,
+Supervisor, Barista, Cashier, Cook; addresses like `riley.chen@example.test`, a reserved domain
+that can't be a real mailbox), their availability, three weeks of published shifts, worked time
+for shifts that have already ended and people clocked in right now. It is built with the app's own
+sign-up and scheduling code, so it behaves like data entered by hand. Use `reset` instead of
+`fresh` to erase and sign up yourself, or `seed` to load demo data into an already-empty database
+(it refuses a database that has any data). Never run it against a server with real data.
+Phones that were signed in to the erased accounts are signed out the next time they call the API.
+
 ## Deploying to a server
 
 1. Point two DNS records at the server, e.g. `app.example.com` and `api.example.com`.
