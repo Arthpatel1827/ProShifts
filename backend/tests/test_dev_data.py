@@ -169,3 +169,74 @@ def test_reset_alone_leaves_an_empty_app_to_sign_up_in(app, seeded, monkeypatch)
 
 def test_demo_staff_use_a_reserved_domain_that_cannot_be_a_real_mailbox():
     assert all(dev_data.staff_email(s[0]).endswith("@example.test") for s in dev_data.STAFF)
+
+
+# ── add-store: a second location under the same owner ─────────────────────────
+from models import Location  # noqa: E402
+
+
+def test_add_store_gives_the_owner_two_locations(app, client, seeded):
+    with app.app_context():
+        info = dev_data.add_store(PASSWORD)
+        assert info["skipped"] == [] and info["shifts"] > 0 and info["owners"] == 1
+        assert Company.query.count() == 1 and Location.query.count() == 2
+        second = Location.query.filter_by(loc_name=dev_data.STORE_2["name"]).one()
+        assert second.timezone == "America/Chicago"
+        assert Shift.query.filter(Shift.location_id == second.loc_id,
+                                  Shift.status != "published").count() == 0
+        general = Channel.query.filter_by(location_id=second.loc_id, channel_type="general").one()
+        # owner + new staff + the floater
+        assert len(general.members) == 1 + len(dev_data.STAFF_2) + 1
+
+    token = _login(client, OWNER).get_json()["access_token"]
+    locs = client.get("/admin/locations", headers={"Authorization": f"Bearer {token}"}).get_json()
+    assert sorted(l["name"] for l in locs["locations"]) == [
+        "Demo Cafe - Harbour Road", "Demo Cafe - Main Street"]
+    # the owner can manage the schedule of the new store, not only see it
+    r = client.get(f"/shifts/week-status?location_id={second.loc_id}&week_start={info['weeks'][1]}",
+                   headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200
+
+
+def test_new_store_staff_see_only_their_store(app, client, seeded):
+    with app.app_context():
+        dev_data.add_store(PASSWORD)
+    token = _login(client, dev_data.staff_email("Quinn Foster")).get_json()["access_token"]
+    locs = client.get("/admin/locations", headers={"Authorization": f"Bearer {token}"}).get_json()
+    assert [l["name"] for l in locs["locations"]] == ["Demo Cafe - Harbour Road"]
+
+
+def test_the_floater_works_both_stores_without_overlaps(app, seeded):
+    with app.app_context():
+        info = dev_data.add_store(PASSWORD)
+        assert info["floater"] == dev_data.staff_email("Riley Chen")
+        riley = AppUser.query.filter_by(user_email=info["floater"]).one()
+        locs = {e.location_id for e in riley.employments if e.status == "active"}
+        assert len(locs) == 2
+        mine = sorted((a.shift.start_time, a.shift.end_time)
+                      for a in ShiftAssignment.query.filter_by(user_id=riley.user_id))
+        assert all(prev_end <= start for (_s, prev_end), (start, _e) in zip(mine, mine[1:]))
+        assert {a.shift.location_id for a in ShiftAssignment.query.filter_by(user_id=riley.user_id)} == locs
+
+
+def test_add_store_twice_adds_nothing_the_second_time(app, seeded):
+    with app.app_context():
+        dev_data.add_store(PASSWORD)
+        counts = (Location.query.count(), AppUser.query.count(), Shift.query.count())
+        with pytest.raises(RuntimeError, match="already exists"):
+            dev_data.add_store(PASSWORD)
+        assert (Location.query.count(), AppUser.query.count(), Shift.query.count()) == counts
+
+
+def test_add_store_needs_exactly_one_company(app):
+    with app.app_context():
+        with pytest.raises(RuntimeError, match="exactly one company"):
+            dev_data.add_store(PASSWORD)
+        assert Location.query.count() == 0
+
+
+def test_add_store_command_never_prints_the_password(app, seeded, monkeypatch, capsys):
+    _script_io(monkeypatch, [], password="Store-two-pass-55")
+    assert dev_data.main(["add-store"]) == 0
+    out = capsys.readouterr().out
+    assert "Store-two-pass-55" not in out and "Harbour Road" in out

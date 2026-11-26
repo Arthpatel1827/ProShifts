@@ -3,6 +3,7 @@
     docker compose run --rm api python -m scripts.dev_data fresh      # erase, then load demo data
     docker compose run --rm api python -m scripts.dev_data reset      # erase only (empty app, sign up yourself)
     docker compose run --rm api python -m scripts.dev_data seed       # demo data into an EMPTY database
+    docker compose run --rm api python -m scripts.dev_data add-store  # second store, same owner
 
 Outside Docker, from backend/ with the same .env the server uses:  python -m scripts.dev_data fresh
 
@@ -10,6 +11,8 @@ Safety:
   * Never runs by itself: not in migrations, not at server start, not in the web or mobile app.
   * `reset` lists what will be lost and only continues if you type the database name.
   * `seed` refuses to touch a database that already has a company or an account.
+  * `add-store` only works on a database holding exactly one company (the demo one), adds
+    nothing if the second store already exists, and never changes or erases existing data.
   * The demo password is typed at a hidden prompt, used for every demo account, and never
     printed, logged or stored anywhere but as a password hash.
 
@@ -41,6 +44,21 @@ STAFF = [
     ("Drew Carter",    "Cashier",    18.00, "part_time", 24, "11:00", "19:00", [0, 1, 2]),
     ("Morgan Diaz",    "Cook",       22.00, "full_time", 40, "09:00", "17:00", [1, 2, 3, 4, 5]),
 ]
+# The second store is an hour behind (Chicago), so multi-location screens also show times in
+# each store's own zone. Same columns as STAFF.
+STORE_2 = {"name": "Demo Cafe - Harbour Road", "address": "2 Harbour Road",
+           "timezone": "America/Chicago"}
+STAFF_2 = [
+    ("Sam Patel",      "Manager",    31.00, "full_time", 40, "08:00", "16:00", [0, 1, 2, 3, 4]),
+    ("Avery Kim",      "Supervisor", 25.50, "full_time", 40, "13:00", "21:00", [2, 3, 4, 5, 6]),
+    ("Quinn Foster",   "Barista",    19.00, "full_time", 40, "07:00", "15:00", [0, 1, 4, 5]),
+    ("Rowan Ellis",    "Barista",    18.50, "part_time", 24, "14:00", "20:00", [1, 3, 6]),
+    ("Skyler Grant",   "Cashier",    18.00, "part_time", 30, "09:00", "17:00", [2, 3, 5]),
+    ("Emery Walsh",    "Cook",       21.50, "full_time", 40, "10:00", "18:00", [0, 1, 2, 3, 4]),
+]
+# Someone from Main Street who also picks up a Saturday at Harbour Road (Main Street days are
+# Mon/Tue/Wed/Fri), to test people who work at two stores: overlap checks span both.
+FLOATER = ("Riley Chen", "Barista", "08:00", "14:00", [5])
 DAY_NAMES = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 SYSTEM_ROLES = {"Owner", "Manager", "Supervisor", "Staff"}   # created by the sign-up wizard
 
@@ -131,10 +149,28 @@ def seed_demo(owner_email, password, owner_name="Demo Owner", today=None, now=No
     comp.is_verified = True
     db.session.commit()
 
+    info = _populate_store(comp_id, loc_id, owner_id, STAFF, password, today=today, now=now)
+    return {"company": comp.comp_name, "location": loc.loc_name, "timezone": DEMO_TIMEZONE,
+            "owner_email": owner_email, **info}
+
+
+def _populate_store(comp_id, loc_id, owner_id, staff, password, today=None, now=None,
+                    floaters=()):
+    """Staff, channels, availability, three weeks of published shifts and worked time for one
+    store. `floaters` are (existing user_id, role name, start, end, days) for people who already
+    work at another store of the company and pick up shifts here too."""
+    from extensions import db
+    from models import (AppUser, BreakEntry, Employment, Role, Shift, ShiftAssignment, TimeEntry)
+    from services.availability_service import AvailabilityService
+    from services.messaging_service import MessagingService
+    from services.shift_service import ShiftService
+    from utils import timezones as tzu
+    from utils.security import hash_password
+
     # 2. Staff: verified accounts, one employment each, custom roles where needed.
     roles = {r.name: r for r in Role.query.filter_by(location_id=loc_id).all()}
     people = {}
-    for name, role_name, rate, emp_type, max_hours, *_ in STAFF:
+    for name, role_name, rate, emp_type, max_hours, *_ in staff:
         if role_name not in roles:
             roles[role_name] = Role(name=role_name, location_id=loc_id, is_system=False,
                                     created_by=owner_id)
@@ -150,14 +186,29 @@ def seed_demo(owner_email, password, owner_name="Demo Owner", today=None, now=No
         db.session.add(emp)
         db.session.flush()
         people[name] = (user.user_id, emp.emp_id, roles[role_name].role_id)
+    # People from another store of the company: a second employment here, same account.
+    for user_id, role_name, *_ in floaters:
+        if role_name not in roles:
+            roles[role_name] = Role(name=role_name, location_id=loc_id, is_system=False,
+                                    created_by=owner_id)
+            db.session.add(roles[role_name])
+            db.session.flush()
+        emp = Employment(user_id=user_id, comp_id=comp_id, location_id=loc_id,
+                         role_id=roles[role_name].role_id, status="active",
+                         employment_type="part_time", max_hours_week=8)
+        db.session.add(emp)
+        db.session.flush()
+        people[user_id] = (user_id, emp.emp_id, roles[role_name].role_id)
     db.session.commit()
+    # (key, start, end, days) for every person who works here
+    schedule = [(x[0], x[5], x[6], x[7]) for x in staff] + [(f[0], f[2], f[3], f[4]) for f in floaters]
 
     # 3. #general and one channel per role, exactly as the app creates them.
     MessagingService().setup_location_channels(loc_id, created_by=owner_id)
 
     # 4. Availability: each person can work their own days, an hour either side of their shift.
     avail = AvailabilityService()
-    for name, _role, _rate, _type, _max, start, end, days in STAFF:
+    for name, start, end, days in schedule:
         _uid, emp_id, _rid = people[name]
         lo = f"{max(int(start[:2]) - 1, 0):02d}:{start[3:]}"
         hi = f"{min(int(end[:2]) + 1, 23):02d}:{end[3:]}"
@@ -175,7 +226,7 @@ def seed_demo(owner_email, password, owner_name="Demo Owner", today=None, now=No
         monday = this_monday + timedelta(weeks=offset)
         rows = [{"role_id": people[n][2], "user_id": people[n][0], "start_time": start,
                  "end_time": end, "days": days, "break_minutes": _break_minutes(start, end)}
-                for n, _r, _rt, _t, _m, start, end, days in STAFF]
+                for n, start, end, days in schedule]
         result = shifts_service.bulk_create_week(caller_user_id=owner_id, location_id=loc_id,
                                                  week_start=monday.isoformat(), rows=rows)
         skipped += result.get("skipped", []) if isinstance(result, dict) else []
@@ -217,12 +268,66 @@ def seed_demo(owner_email, password, owner_name="Demo Owner", today=None, now=No
     db.session.commit()
 
     return {
-        "company": comp.comp_name, "location": loc.loc_name, "timezone": DEMO_TIMEZONE,
-        "owner_email": owner_email, "staff_emails": [staff_email(s[0]) for s in STAFF],
+        "staff_emails": [staff_email(x[0]) for x in staff],
         "weeks": [(this_monday + timedelta(weeks=o)).isoformat() for o in (-1, 0, 1)],
         "shifts": Shift.query.filter_by(location_id=loc_id).count(),
         "time_entries": worked, "on_the_clock": on_the_clock, "skipped": skipped,
     }
+
+
+def add_store(password, today=None, now=None):
+    """Add the second demo store to the one company in the database, under the same owner(s).
+    Returns a summary dict (no secrets). Changes nothing that already exists."""
+    from extensions import db
+    from models import AppUser, Company, Employment, Location, Role
+    from services.registration_service import RegistrationService
+
+    if len(password or "") < MIN_PASSWORD:
+        raise ValueError(f"The demo password needs at least {MIN_PASSWORD} characters.")
+    companies = Company.query.all()
+    if len(companies) != 1:
+        raise RuntimeError(f"add-store needs exactly one company in the database; found "
+                           f"{len(companies)}. Load the demo business first (`fresh` or `seed`).")
+    comp = companies[0]
+    if Location.query.filter_by(comp_id=comp.comp_id, loc_name=STORE_2["name"]).first():
+        raise RuntimeError(f"'{STORE_2['name']}' already exists.")
+    taken = [staff_email(x[0]) for x in STAFF_2
+             if AppUser.query.filter_by(user_email=staff_email(x[0])).first()]
+    if taken:
+        raise RuntimeError(f"These accounts already exist: {', '.join(taken)}.")
+
+    owners = (Employment.query.join(Role, Employment.role_id == Role.role_id)
+              .filter(Employment.comp_id == comp.comp_id, Employment.status == "active",
+                      db.func.lower(Role.name) == "owner").all())
+    if not owners:
+        raise RuntimeError("The company has no active owner.")
+    owner_ids = sorted({e.user_id for e in owners})
+    floater = AppUser.query.filter_by(user_email=staff_email(FLOATER[0])).first()
+    db.session.rollback()
+
+    # The store, its system roles (the same ones the sign-up wizard creates) and an Owner
+    # employment for every owner: in ProShifts a manager's rights are per location.
+    loc = Location(comp_id=comp.comp_id, loc_name=STORE_2["name"],
+                   loc_address=f"{STORE_2['address']}, 00000", timezone=STORE_2["timezone"])
+    db.session.add(loc)
+    db.session.flush()
+    roles = {}
+    for name in RegistrationService.SYSTEM_ROLES:
+        roles[name] = Role(name=name, location_id=loc.loc_id, is_system=True, created_by=owner_ids[0])
+        db.session.add(roles[name])
+    db.session.flush()
+    for uid in owner_ids:
+        db.session.add(Employment(user_id=uid, comp_id=comp.comp_id, location_id=loc.loc_id,
+                                  role_id=roles["Owner"].role_id, status="active"))
+    db.session.commit()
+    loc_id, loc_name = loc.loc_id, loc.loc_name
+
+    floaters = [(floater.user_id, *FLOATER[1:])] if floater else []
+    info = _populate_store(comp.comp_id, loc_id, owner_ids[0], STAFF_2, password,
+                           today=today, now=now, floaters=floaters)
+    return {"company": comp.comp_name, "location": loc_name, "timezone": STORE_2["timezone"],
+            "owners": len(owner_ids), "floater": staff_email(FLOATER[0]) if floater else None,
+            **info}
 
 
 # ── Command line ──────────────────────────────────────────────────────────────
@@ -240,7 +345,7 @@ def _ask_password():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="scripts.dev_data", description=__doc__.split("\n\n")[0])
-    parser.add_argument("command", choices=["reset", "seed", "fresh"])
+    parser.add_argument("command", choices=["reset", "seed", "fresh", "add-store"])
     parser.add_argument("--owner-email", help="email for the owner account (asked if omitted)")
     parser.add_argument("--owner-name", default="Demo Owner")
     args = parser.parse_args(argv)
@@ -258,6 +363,25 @@ def main(argv=None):
                 return 1
             wipe_all()
             print("Erased. The tables are empty.")
+        if args.command == "add-store":
+            print("The new staff accounts get the password you type now (use the same one as the "
+                  "other demo accounts to keep things simple).")
+            try:
+                info = add_store(_ask_password())
+            except (ValueError, RuntimeError) as e:
+                print(f"Nothing was added: {e}")
+                return 1
+            print(f"\nAdded {info['location']} ({info['timezone']}) to {info['company']}: "
+                  f"{info['shifts']} shifts over weeks starting {', '.join(info['weeks'])}, "
+                  f"{info['time_entries']} worked time entries, "
+                  f"{info['on_the_clock']} people on the clock right now.")
+            print("Owner:  same account(s) as the first store, now also Owner here.")
+            print("Staff:  " + ", ".join(info["staff_emails"]))
+            if info["floater"]:
+                print(f"Works at both stores: {info['floater']} (Saturdays here).")
+            if info["skipped"]:
+                print(f"Note: {len(info['skipped'])} shift rows were skipped by the schedule rules.")
+            return 0
         if args.command in ("seed", "fresh"):
             email = args.owner_email or input("Your email (becomes the owner account): ").strip()
             if not valid_email(email):

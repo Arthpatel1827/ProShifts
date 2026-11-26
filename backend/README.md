@@ -79,7 +79,8 @@ the compose file sets `redis://redis:6379/...` itself.
 
 `python -m scripts.dev_data fresh` (run from `backend/` with the server's `.env`; in Docker see the
 root README) erases the database after you type its name, then loads a demo business through the
-app's own services. `reset` only erases; `seed` only loads, into an empty database. It never runs
+app's own services. `reset` only erases; `seed` only loads, into an empty database. `add-store`
+adds a second store under the same owner, for multi-location testing. It never runs
 on its own, and the demo password is typed at a hidden prompt, never printed.
 
 ### Timezones

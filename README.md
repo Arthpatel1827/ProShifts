@@ -76,6 +76,10 @@ for shifts that have already ended and people clocked in right now. It is built 
 sign-up and scheduling code, so it behaves like data entered by hand. Use `reset` instead of
 `fresh` to erase and sign up yourself, or `seed` to load demo data into an already-empty database
 (it refuses a database that has any data). Never run it against a server with real data.
+To try multi-location features, run `docker compose run --rm api python -m scripts.dev_data add-store`
+afterwards: it adds "Demo Cafe - Harbour Road" (Chicago time, one hour behind) with 6 more staff
+and its own schedule under the same owner, and Riley Chen also works Saturdays there. It only
+works when the database holds exactly one company, and adds nothing if that store already exists.
 Phones that were signed in to the erased accounts are signed out the next time they call the API.
 
 ## Deploying to a server
