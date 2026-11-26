@@ -1,5 +1,5 @@
 // src/screens/admin/InviteStaffScreen.tsx
-import React, { useEffect, useState } from 'react';
+import React, { useContext, useEffect, useMemo, useState } from 'react';
 import {
     View,
     Text,
@@ -20,14 +20,20 @@ import { useQuery, useMutation } from '@apollo/client/react';
 import { inviteOutcome } from '../../utils/inviteOutcome';
 import { colors }       from '../../theme/colors';
 import {
+    LOCATION_ROLES_QUERY,
     MY_LOCATIONS_QUERY,
     SEND_ONBOARDING_INVITE_MUTATION,
 } from '../../graphql/operations';
+import { AuthContext } from '../../context/AuthContext';
+import { invitableRoles, roleLevel } from '../../utils/roles';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 type Location = { id: number; name: string };
 type MyLocationsQueryData = { myLocations: Location[] };
+type RoleOption = { id: number; name: string };
+type LocationRolesData = { locationRoles: RoleOption[] };
+const NEW_ROLE = '__new__';
 type SendInviteData = {
     sendOnboardingInvite: { inviteId: number; email: string; emailSent: boolean; tempPassword: string | null };
 };
@@ -45,8 +51,24 @@ export default function InviteStaffScreen({ navigation }: any) {
     const [selectedLocation, setSelectedLocation] = useState<Location | null>(null);
     const [modalOpen,        setModalOpen]        = useState(false);
     const [submitting,       setSubmitting]       = useState(false);
+    const [rolePickerOpen,   setRolePickerOpen]   = useState(false);
+    const [typingNewRole,    setTypingNewRole]    = useState(false);
+    const { user } = useContext(AuthContext);
 
     const { data, loading } = useQuery<MyLocationsQueryData>(MY_LOCATIONS_QUERY);
+
+    // The selected store's roles, highest level first; Owner/General Manager only for an Owner.
+    const { data: rolesData } = useQuery<LocationRolesData>(LOCATION_ROLES_QUERY, {
+        variables: { locationId: selectedLocation?.id },
+        skip: !selectedLocation,
+        fetchPolicy: 'cache-and-network',
+    });
+    const roleOptions = useMemo(
+        () => invitableRoles(rolesData?.locationRoles ?? [], user?.role?.name)
+            .slice()
+            .sort((a, b) => roleLevel(b.name) - roleLevel(a.name) || a.name.localeCompare(b.name)),
+        [rolesData, user?.role?.name],
+    );
 
     useEffect(() => {
         if (data?.myLocations?.length && !selectedLocation) {
@@ -67,6 +89,10 @@ export default function InviteStaffScreen({ navigation }: any) {
             Alert.alert('Missing location', 'Please select a location.');
             return;
         }
+        if (!position.trim()) {
+            Alert.alert('Missing role', 'Choose a role, or type the name of the new role.');
+            return;
+        }
 
         setSubmitting(true);
         try {
@@ -82,6 +108,7 @@ export default function InviteStaffScreen({ navigation }: any) {
             Alert.alert(title, body, [{ text: 'OK', onPress: () => navigation.goBack() }]);
             setEmail('');
             setPosition('Staff');
+            setTypingNewRole(false);
         } catch (err: any) {
             const message =
                 err?.graphQLErrors?.[0]?.message ||
@@ -146,18 +173,29 @@ export default function InviteStaffScreen({ navigation }: any) {
                             returnKeyType="next"
                         />
 
-                        <Text style={[styles.label, { marginTop: 4 }]}>
-                            Position / role
-                            <Text style={styles.optional}> (optional)</Text>
-                        </Text>
-                        <TextInput
-                            value={position}
-                            onChangeText={setPosition}
-                            placeholder="e.g. Barista, Server, Host..."
-                            placeholderTextColor={colors.gray}
-                            style={styles.input}
-                            returnKeyType="done"
-                        />
+                        <Text style={[styles.label, { marginTop: 4 }]}>Role</Text>
+                        <Pressable
+                            style={[styles.input, styles.roleField]}
+                            onPress={() => setRolePickerOpen(true)}
+                            accessibilityLabel="Choose role"
+                        >
+                            <Text style={{ color: colors.text, fontSize: 14, flex: 1 }}>
+                                {typingNewRole ? 'New role…' : (position || 'Choose a role')}
+                            </Text>
+                            <Ionicons name="chevron-down" size={16} color={colors.gray} />
+                        </Pressable>
+                        {typingNewRole && (
+                            <TextInput
+                                value={position}
+                                onChangeText={setPosition}
+                                placeholder="New role name, e.g. Host"
+                                placeholderTextColor={colors.gray}
+                                style={styles.input}
+                                autoFocus
+                                maxLength={50}
+                                returnKeyType="done"
+                            />
+                        )}
                     </View>
 
                     {/* ── Location card ── */}
@@ -219,11 +257,43 @@ export default function InviteStaffScreen({ navigation }: any) {
                     </Pressable>
 
                     <Text style={styles.footerNote}>
-                        Staff will be assigned the "Staff" role by default.
-                        You can change their role from Team &amp; Roles after they join.
+                        Pick one of this store's roles, or choose "New role…" to add one.
+                        You can change their role from Team &amp; Roles later.
                     </Text>
                 </ScrollView>
             </KeyboardAvoidingView>
+
+            {/* ── Role picker ── */}
+            <Modal visible={rolePickerOpen} transparent animationType="fade" onRequestClose={() => setRolePickerOpen(false)}>
+                <Pressable style={styles.modalBackdrop} onPress={() => setRolePickerOpen(false)}>
+                    <View style={styles.modalSheet}>
+                        <Text style={styles.modalTitle}>Role at {selectedLocation?.name ?? 'this store'}</Text>
+                        <FlatList
+                            data={[...roleOptions, { id: -1, name: NEW_ROLE }]}
+                            keyExtractor={item => String(item.id)}
+                            renderItem={({ item }) => {
+                                const isNew = item.name === NEW_ROLE;
+                                const active = isNew ? typingNewRole : (!typingNewRole && item.name === position);
+                                return (
+                                    <Pressable
+                                        style={styles.roleRow}
+                                        onPress={() => {
+                                            if (isNew) { setTypingNewRole(true); setPosition(''); }
+                                            else { setTypingNewRole(false); setPosition(item.name); }
+                                            setRolePickerOpen(false);
+                                        }}
+                                    >
+                                        <Text style={[styles.roleRowText, active && { color: colors.primary, fontWeight: '700' }]}>
+                                            {isNew ? '+ New role…' : item.name}
+                                        </Text>
+                                        {active && <Ionicons name="checkmark" size={18} color={colors.primary} />}
+                                    </Pressable>
+                                );
+                            }}
+                        />
+                    </View>
+                </Pressable>
+            </Modal>
 
             {/* ── Location picker modal ── */}
             <Modal visible={modalOpen} transparent animationType="fade">
@@ -340,6 +410,13 @@ const styles = StyleSheet.create({
         fontWeight: '400',
         color:      colors.gray,
     },
+
+    roleField: { flexDirection: 'row', alignItems: 'center' },
+    roleRow: {
+        paddingVertical: 12, paddingHorizontal: 6, flexDirection: 'row',
+        alignItems: 'center', justifyContent: 'space-between',
+    },
+    roleRowText: { fontSize: 14, color: colors.text },
 
     input: {
         borderWidth:       1,

@@ -126,6 +126,10 @@ export default function ScheduleScreen({ navigation, route }: any) {
         route?.params?.locationId ?? null
     );
     const [showLocationPicker, setShowLocationPicker] = useState(false);
+    // Opened from the dashboard with a store: follow it, also when this tab was already open.
+    useEffect(() => {
+        if (route?.params?.locationId) setSelectedLocationId(route.params.locationId);
+    }, [route?.params?.locationId]);
 
     // ── Locations ─────────────────────────────────────────────────────────────
     const { data: locData } = useQuery<MyLocationsData>(MY_LOCATIONS_QUERY, {

@@ -24,6 +24,7 @@ import { BarChart, LineChart, PieChart } from 'react-native-chart-kit';
 
 import { colors } from '../../theme/colors';
 import { AnalyticsAPI } from '../../api/api';
+import EmployeeCostTable, { EmployeeHoursData } from '../../components/analytics/EmployeeCostTable';
 import { AuthContext } from '../../context/AuthContext';
 import { useQuery } from '@apollo/client/react';
 import { MY_LOCATIONS_QUERY } from '../../graphql/operations';
@@ -241,10 +242,30 @@ export default function AnalyticsScreen({ navigation, route }: any) {
         fetchData();
     }, [fetchData]);
 
+    // Hours & cost by employee: the week containing the selected date, this store only.
+    const [empHours, setEmpHours] = useState<EmployeeHoursData | null>(null);
+    const [empHoursLoading, setEmpHoursLoading] = useState(false);
+    const fetchEmpHours = useCallback(async () => {
+        if (!selectedLocId) return;
+        const ws = getWeekStart(currentDate);
+        const local = `${ws.getFullYear()}-${String(ws.getMonth() + 1).padStart(2, '0')}-${String(ws.getDate()).padStart(2, '0')}`;
+        setEmpHoursLoading(true);
+        try {
+            const { data: res } = await AnalyticsAPI.employees(selectedLocId, local);
+            setEmpHours(res);
+        } catch {
+            setEmpHours(null);
+        } finally {
+            setEmpHoursLoading(false);
+        }
+    }, [selectedLocId, currentDate]);
+    useEffect(() => { fetchEmpHours(); }, [fetchEmpHours]);
+
     const onRefresh = useCallback(() => {
         setRefreshing(true);
         fetchData();
-    }, [fetchData]);
+        fetchEmpHours();
+    }, [fetchData, fetchEmpHours]);
 
     // ── Chart data ────────────────────────────────────────────────────────────
 
@@ -645,6 +666,9 @@ export default function AnalyticsScreen({ navigation, route }: any) {
                             ))}
                         </View>
                     )}
+
+                    {/* Hours & cost by employee */}
+                    <EmployeeCostTable data={empHours} loading={empHoursLoading} />
 
                     {/* Overtime */}
                     {data.summary.overtime_hours > 0 && (

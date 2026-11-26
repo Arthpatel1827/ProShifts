@@ -13,6 +13,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../../theme/colors';
 import { ShiftsAPI, AdminAPI } from '../../api/api';
+import { canWorkRole, eligibleFor, isOwnerLevel, LevelGroup, LevelPerson, roleLevel } from '../../utils/roles';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -27,8 +28,13 @@ type ShiftDetail = {
     status:        'draft' | 'published' | 'cancelled';
     created_by_ai: boolean;
     published_at?: string | null;
-    assignments:   { user_id: number; assigned_at: string }[];
+    role_id?:      number | null;
+    location_name?: string | null;
+    assignments:   { user_id: number; assigned_at: string; name?: string | null;
+                     loaned_from_location_id?: number | null }[];
 };
+
+type OtherStore = { location_id: number; location_name: string; employees: LevelPerson[] };
 
 type StaffMember = {
     user_id:      number;
@@ -80,6 +86,8 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
     const [showAddStaff,   setShowAddStaff]   = useState(false);
     const [assigning,      setAssigning]      = useState<number | null>(null);
     const [unassigning,    setUnassigning]    = useState<number | null>(null);
+    const [roleGroups,     setRoleGroups]     = useState<LevelGroup[]>([]);
+    const [otherStores,    setOtherStores]    = useState<OtherStore[]>([]);
 
     // ── Fetch shift ───────────────────────────────────────────────────────────
     const fetchShift = useCallback(async () => {
@@ -102,6 +110,16 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
         } catch {
             setAllStaff([]);
         }
+        // Who may work which role here, and (owners and general managers only) the
+        // company's other stores' staff for a one-shift loan.
+        try {
+            const { data } = await ShiftsAPI.rolesWithStaff(locationId, true);
+            setRoleGroups(Array.isArray(data?.roles) ? data.roles : []);
+            setOtherStores(data?.other_stores ?? []);
+        } catch {
+            setRoleGroups([]);
+            setOtherStores([]);
+        }
     }, [locationId]);
 
     useEffect(() => {
@@ -110,14 +128,32 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
     }, [fetchShift, fetchStaff]);
 
     // ── Assign staff ──────────────────────────────────────────────────────────
-    const handleAssign = async (userId: number) => {
+    const borrow = (person: LevelPerson, store: OtherStore) => {
+        Alert.alert(
+            'Borrow for this shift?',
+            `${person.name} from ${store.location_name} will work this one shift here. ` +
+            `They stay on their own store's team and are costed at their own rate.`,
+            [{ text: 'Cancel', style: 'cancel' }, { text: 'Borrow', onPress: () => handleAssign(person.user_id) }],
+        );
+    };
+
+    const handleAssign = async (userId: number, allowOutsideAvailability = false) => {
         if (!shift) return;
         setAssigning(userId);
         try {
-            await ShiftsAPI.assign(shift.shift_id, userId);
+            await ShiftsAPI.assign(shift.shift_id, userId, allowOutsideAvailability);
             await fetchShift();
         } catch (e: any) {
-            Alert.alert('Error', e?.response?.data?.error ?? 'Could not assign staff.');
+            const body = e?.response?.data;
+            if (body?.code === 'OUTSIDE_AVAILABILITY' && !allowOutsideAvailability) {
+                // The server asks first when the shift is outside the person's availability.
+                Alert.alert('Outside availability', `${body.error}\n\nAssign anyway?`, [
+                    { text: 'Cancel', style: 'cancel' },
+                    { text: 'Assign anyway', onPress: () => handleAssign(userId, true) },
+                ]);
+            } else {
+                Alert.alert('Error', body?.error ?? 'Could not assign staff.');
+            }
         } finally {
             setAssigning(null);
         }
@@ -193,8 +229,36 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
     if (!shift) return null;
 
     const assignedIds     = new Set(shift.assignments.map(a => a.user_id));
-    const unassignedStaff = allStaff.filter(s => !assignedIds.has(s.user_id));
-    const assignedStaff   = allStaff.filter(s => assignedIds.has(s.user_id));
+    // Assigned people come from the shift itself, so someone borrowed from another store
+    // (not on this store's staff list) still shows, marked as covering.
+    const storeNames = new Map(otherStores.map(s => [s.location_id, s.location_name]));
+    const assignedStaff = shift.assignments.map(a => {
+        const member = allStaff.find(s => s.user_id === a.user_id);
+        return {
+            user_id: a.user_id,
+            username: member?.username ?? a.name ?? 'Employee',
+            display_name: member?.display_name ?? a.name,
+            role: a.loaned_from_location_id
+                ? `Borrowed from ${storeNames.get(a.loaned_from_location_id) ?? 'another store'}`
+                : (member?.role ?? 'Staff'),
+        };
+    });
+    // Who can be added: for a shift with a role, everyone allowed to work it (own level or
+    // below, team members across team roles); otherwise anyone on the team.
+    const shiftGroup = shift.role_id ? roleGroups.find(g => g.role_id === shift.role_id) : undefined;
+    const shiftLevel = shiftGroup?.level ?? roleLevel(shift.role ?? 'Staff');
+    const eligibleIds = shiftGroup
+        ? new Set(eligibleFor(shiftGroup, roleGroups).map(e => e.person.user_id))
+        : null;
+    const unassignedStaff = allStaff.filter(s =>
+        !assignedIds.has(s.user_id) && (eligibleIds ? eligibleIds.has(s.user_id) : !isOwnerLevel(s.role)));
+    const borrowable = otherStores
+        .map(store => ({
+            ...store,
+            employees: store.employees.filter(p =>
+                !assignedIds.has(p.user_id) && canWorkRole(p.level ?? roleLevel(p.role), shiftLevel)),
+        }))
+        .filter(store => store.employees.length > 0);
 
     const statusColor =
         shift.status === 'published' ? colors.success :
@@ -315,7 +379,7 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
                         <Text style={styles.sectionTitle}>
                             Assigned Staff ({assignedStaff.length})
                         </Text>
-                        {shift.status !== 'cancelled' && unassignedStaff.length > 0 && (
+                        {shift.status !== 'cancelled' && (unassignedStaff.length > 0 || borrowable.length > 0) && (
                             <Pressable
                                 onPress={() => setShowAddStaff(p => !p)}
                                 style={styles.addStaffBtn}
@@ -397,6 +461,30 @@ export default function ShiftDetailScreen({ route, navigation }: any) {
                             ))}
                         </View>
                     )}
+                    {showAddStaff && borrowable.map(store => (
+                        <View key={store.location_id} style={styles.addStaffPanel}>
+                            <Text style={styles.addStaffPanelTitle}>From {store.location_name}</Text>
+                            {store.employees.map(person => (
+                                <Pressable
+                                    key={person.user_id}
+                                    style={styles.addStaffRow}
+                                    onPress={() => borrow(person, store)}
+                                    disabled={assigning === person.user_id}
+                                >
+                                    <View style={styles.memberAvatar}>
+                                        <Text style={styles.memberAvatarText}>{(person.name || '?')[0].toUpperCase()}</Text>
+                                    </View>
+                                    <View style={{ flex: 1 }}>
+                                        <Text style={styles.memberName}>{person.name}</Text>
+                                        <Text style={styles.memberRole}>{person.role ?? 'Staff'} · borrow for this shift</Text>
+                                    </View>
+                                    {assigning === person.user_id
+                                        ? <ActivityIndicator size="small" color={colors.primary} />
+                                        : <Ionicons name="swap-horizontal-outline" size={22} color={colors.primary} />}
+                                </Pressable>
+                            ))}
+                        </View>
+                    ))}
                 </View>
             </ScrollView>
         </SafeAreaView>

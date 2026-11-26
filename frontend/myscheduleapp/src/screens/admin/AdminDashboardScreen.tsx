@@ -14,6 +14,7 @@ import { colors } from '../../theme/colors';
 import { AuthContext } from '../../context/AuthContext';
 import { useNotifications } from '../../hooks/useNotifications';
 import { ShiftsAPI, AdminAPI, SwapsAPI, DropsAPI, TimeOffAPI } from '../../api/api';
+import StorePicker, { StoreOption } from '../../components/StorePicker';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -49,7 +50,19 @@ export default function AdminDashboardScreen({ navigation }: any) {
     const { user }  = useContext(AuthContext);
     const { unreadCount }   = useNotifications();
 
-    const locationId = user?.primaryLocation?.id ?? null;
+    // Owners, general managers and managers of several stores switch store here; every
+    // number on this screen and the screens it opens follow the selected store.
+    const [stores, setStores] = useState<StoreOption[]>([]);
+    const [locationId, setLocationId] = useState<number | null>(user?.primaryLocation?.id ?? null);
+    useEffect(() => {
+        AdminAPI.listLocations()
+            .then(({ data }) => {
+                const list: StoreOption[] = (data?.locations ?? []).map((l: any) => ({ id: l.id, name: l.name }));
+                setStores(list);
+                setLocationId(cur => (cur && list.some(s => s.id === cur)) ? cur : (list[0]?.id ?? cur));
+            })
+            .catch(() => {});
+    }, []);
 
     const [stats, setStats] = useState<Stats>({
         totalHours: null, totalStaff: null, totalCost: null, loading: true,
@@ -158,7 +171,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
             description: 'Create, edit and publish weekly shifts.',
             color: colors.primary,
             badge: 'Core',
-            onPress: () => navigation.navigate('Schedule', {}),
+            onPress: () => navigation.navigate('Schedule', { locationId: locationId ?? undefined }),
         },
         {
             icon: 'people-outline',
@@ -202,7 +215,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
             description: 'Auto-generate schedules with AI.',
             color: '#8B5CF6',
             badge: 'Advanced',
-            onPress: () => navigation.navigate('AIAssistant'),
+            onPress: () => navigation.navigate('AIAssistant', { locationId: locationId ?? undefined }),
         },
     ];
 
@@ -230,6 +243,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
                     </View>
 
                     <View style={styles.headerRight}>
+                        <StorePicker stores={stores} selectedId={locationId} onSelect={setLocationId} />
                         <Pressable
                             onPress={() => navigation.navigate('Notifications')}
                             style={styles.iconBtn}

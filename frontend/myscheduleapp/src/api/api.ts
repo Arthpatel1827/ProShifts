@@ -117,6 +117,11 @@ export const AdminAPI = {
         position?: string;
     }) => api.post('/onboarding/invite', body),
 
+    // Owner / general manager only. Without confirm: what would happen (a preview).
+    transferEmployee: (user_id: number, body: {
+        from_location_id: number; to_location_id: number; confirm?: boolean;
+    }) => api.post(`/admin/staff/${user_id}/transfer`, body),
+
     getEmployeeProfile: (user_id: number) =>
         api.get(`/admin/staff/${user_id}/profile`),
 
@@ -165,8 +170,9 @@ export const ShiftsAPI = {
     cancel: (shift_id: number) =>
         api.delete(`/shifts/${shift_id}`),
 
-    assign: (shift_id: number, user_id: number) =>
-        api.post(`/shifts/${shift_id}/assign`, { user_id }),
+    assign: (shift_id: number, user_id: number, allow_outside_availability = false) =>
+        api.post(`/shifts/${shift_id}/assign`,
+            allow_outside_availability ? { user_id, allow_outside_availability } : { user_id }),
 
     unassign: (shift_id: number, user_id: number) =>
         api.delete(`/shifts/${shift_id}/assign`, { data: { user_id } }),
@@ -177,8 +183,10 @@ export const ShiftsAPI = {
     laborCost: (location_id: number, week_start: string, hourly_rate?: number) =>
         api.get('/shifts/labor-cost', { params: { location_id, week_start, hourly_rate } }),
 
-    rolesWithStaff: (location_id: number) =>
-        api.get('/shifts/roles-with-staff', { params: { location_id } }),
+    rolesWithStaff: (location_id: number, includeOtherStores = false) =>
+        api.get('/shifts/roles-with-staff', {
+            params: includeOtherStores ? { location_id, include_other_stores: 1 } : { location_id },
+        }),
 
     bulkWeek: (body: {
         location_id: number;
@@ -394,6 +402,9 @@ export const AnalyticsAPI = {
         api.get('/admin/analytics/', {
             params: { location_id, period, start_date },
         }),
+    // Hours & cost per employee for one store and week (week_start: any day of the week).
+    employees: (location_id: number, week_start: string) =>
+        api.get('/admin/analytics/employees', { params: { location_id, week_start } }),
 };
 
 // ── Time Off API ───────────────────────────────────────────────────────────────

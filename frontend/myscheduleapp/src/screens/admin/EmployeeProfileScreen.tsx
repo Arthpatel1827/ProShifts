@@ -1,5 +1,5 @@
 // src/screens/admin/EmployeeProfileScreen.tsx
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useContext, useEffect, useState } from 'react';
 import {
     View,
     Text,
@@ -10,11 +10,15 @@ import {
     Alert,
     ActivityIndicator,
     Switch,
+    Modal,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons }     from '@expo/vector-icons';
 import { colors }       from '../../theme/colors';
 import { AdminAPI }     from '../../api/api';
+import { AuthContext }  from '../../context/AuthContext';
+import { isOwnerLevel } from '../../utils/roles';
+import { describeApiError } from '../../utils/apiError';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -79,6 +83,18 @@ export default function EmployeeProfileScreen({ route, navigation }: any) {
     const [emergencyPhone,   setEmergencyPhone]   = useState('');
     const [notes,            setNotes]            = useState('');
     const [status,           setStatus]           = useState<'active' | 'inactive'>('active');
+
+    // ── Move to another store (owners and general managers) ─────────────────
+    const { user } = useContext(AuthContext);
+    const [stores, setStores] = useState<{ id: number; name: string }[]>([]);
+    const [movePickerOpen, setMovePickerOpen] = useState(false);
+    const canMove = isOwnerLevel(user?.role?.name);
+    useEffect(() => {
+        if (!canMove) return;
+        AdminAPI.listLocations()
+            .then(({ data }) => setStores((data?.locations ?? []).map((l: any) => ({ id: l.id, name: l.name }))))
+            .catch(() => setStores([]));
+    }, [canMove]);
 
     // ── Fetch ─────────────────────────────────────────────────────────────────
     const fetchProfile = useCallback(async () => {
@@ -158,6 +174,42 @@ export default function EmployeeProfileScreen({ route, navigation }: any) {
                 },
             ]
         );
+    };
+
+    const fromStoreId = locationId || profile?.location_id;
+    const otherStores = stores.filter(s => s.id !== fromStoreId);
+
+    const moveTo = async (store: { id: number; name: string }) => {
+        setMovePickerOpen(false);
+        const body = { from_location_id: fromStoreId, to_location_id: store.id };
+        const personName = profile?.display_name || profile?.username || 'This employee';
+        try {
+            const { data } = await AdminAPI.transferEmployee(userId, body);
+            const n = data?.preview?.upcoming_shifts_released ?? 0;
+            Alert.alert(
+                `Move to ${store.name}?`,
+                `${personName} will work at ${store.name} as ${data?.preview?.role ?? 'their current role'} from now on. ` +
+                `Pay rate, hours limit, availability and history move with them.` +
+                (n ? `\n\n${n} upcoming shift${n === 1 ? '' : 's'} at their current store will be released for someone else.` : ''),
+                [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                        text: 'Move', style: 'destructive',
+                        onPress: async () => {
+                            try {
+                                await AdminAPI.transferEmployee(userId, { ...body, confirm: true });
+                                Alert.alert('Moved ✓', `${personName} now works at ${store.name}.`,
+                                    [{ text: 'OK', onPress: () => navigation.goBack() }]);
+                            } catch (e) {
+                                Alert.alert('Could not move', describeApiError(e, 'Please try again.'));
+                            }
+                        },
+                    },
+                ],
+            );
+        } catch (e) {
+            Alert.alert('Could not move', describeApiError(e, 'Please try again.'));
+        }
     };
 
     // ── Loading ───────────────────────────────────────────────────────────────
@@ -427,6 +479,18 @@ export default function EmployeeProfileScreen({ route, navigation }: any) {
 
                 {/* ── Danger zone ── */}
                 <View style={styles.dangerCard}>
+                    {canMove && otherStores.length > 0 && !isOwnerLevel(profile?.role) && (
+                        <Pressable style={styles.dangerRow} onPress={() => setMovePickerOpen(true)}>
+                            <View style={[styles.dangerIconWrap, { backgroundColor: colors.primary + '12' }]}>
+                                <Ionicons name="swap-horizontal-outline" size={20} color={colors.primary} />
+                            </View>
+                            <View style={{ flex: 1 }}>
+                                <Text style={[styles.dangerTitle, { color: colors.primary }]}>Move to another store</Text>
+                                <Text style={styles.dangerSub}>Permanently. For one shift, use Borrow on the shift.</Text>
+                            </View>
+                            <Ionicons name="chevron-forward" size={18} color={colors.gray} />
+                        </Pressable>
+                    )}
                     <Pressable style={styles.dangerRow} onPress={handleToggleStatus}>
                         <View style={[
                             styles.dangerIconWrap,
@@ -459,6 +523,19 @@ export default function EmployeeProfileScreen({ route, navigation }: any) {
 
                 <View style={{ height: 40 }} />
             </ScrollView>
+            <Modal visible={movePickerOpen} transparent animationType="fade" onRequestClose={() => setMovePickerOpen(false)}>
+                <Pressable style={styles.moveBackdrop} onPress={() => setMovePickerOpen(false)}>
+                    <View style={styles.moveSheet}>
+                        <Text style={styles.moveTitle}>Move to which store?</Text>
+                        {otherStores.map(store => (
+                            <Pressable key={store.id} style={styles.moveRow} onPress={() => moveTo(store)}>
+                                <Ionicons name="location-outline" size={16} color={colors.primary} />
+                                <Text style={styles.moveRowText}>{store.name}</Text>
+                            </Pressable>
+                        ))}
+                    </View>
+                </Pressable>
+            </Modal>
         </SafeAreaView>
     );
 }
@@ -500,6 +577,12 @@ const statStyles = StyleSheet.create({
 // ── Styles ────────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
+    moveBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.25)', justifyContent: 'center', padding: 24 },
+    moveSheet:    { backgroundColor: '#fff', borderRadius: 14, padding: 16 },
+    moveTitle:    { fontSize: 15, fontWeight: '700', color: colors.text, marginBottom: 8 },
+    moveRow:      { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 12 },
+    moveRowText:  { fontSize: 14, color: colors.text },
+
     safe:             { flex: 1, backgroundColor: '#F8F8FC' },
     scroll:           { flex: 1 },
     content:          { padding: 16, paddingBottom: 40 },

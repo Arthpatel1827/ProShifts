@@ -9,11 +9,12 @@ import { Ionicons }     from '@expo/vector-icons';
 import { colors }       from '../../theme/colors';
 import { ShiftsAPI }    from '../../api/api';
 import { AuthContext }  from '../../context/AuthContext';
+import { eligibleFor }  from '../../utils/roles';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
-type Employee = { user_id: number; name: string; role?: string | null };
-type RoleGroup = { role_id: number | null; role_name: string; employees: Employee[] };
+type Employee = { user_id: number; name: string; role?: string | null; level?: number };
+type RoleGroup = { role_id: number | null; role_name: string; level?: number; employees: Employee[] };
 
 type Row = {
     key:        string;        // local unique key
@@ -382,7 +383,7 @@ export default function WeekScheduleScreen({ route, navigation }: any) {
                             const k        = roleKeyOf(g);
                             const isOpen   = expanded[k];
                             const rows     = rowsByRole[k] ?? [];
-                            const hasStaff = g.employees.length > 0;
+                            const hasStaff = eligibleFor(g, roleGroups).length > 0;
                             return (
                                 <View key={k} style={styles.roleCard}>
                                     <Pressable
@@ -413,7 +414,7 @@ export default function WeekScheduleScreen({ route, navigation }: any) {
                                         <View style={styles.roleBody}>
                                             {!hasStaff ? (
                                                 <Text style={styles.noStaffText}>
-                                                    No employees in this role.
+                                                    Nobody can work this role yet.
                                                 </Text>
                                             ) : (
                                                 <>
@@ -488,7 +489,9 @@ export default function WeekScheduleScreen({ route, navigation }: any) {
                         <ScrollView style={{ maxHeight: 360 }} showsVerticalScrollIndicator={false}>
                             {empPicker && (() => {
                                 const group = roleGroups.find(g => roleKeyOf(g) === empPicker.roleKey);
-                                return (group?.employees ?? []).map(emp => {
+                                // Everyone allowed to work this role: its own people first, then
+                                // others at that level or above (utils/roles.ts).
+                                return (group ? eligibleFor(group, roleGroups) : []).map(({ person: emp, ownRole }) => {
                                     const selected = empPicker.row.user_id === emp.user_id;
                                     return (
                                         <Pressable
@@ -507,7 +510,12 @@ export default function WeekScheduleScreen({ route, navigation }: any) {
                                                     {emp.name[0].toUpperCase()}
                                                 </Text>
                                             </View>
-                                            <Text style={styles.empRowName}>{emp.name}</Text>
+                                            <View style={{ flex: 1 }}>
+                                                <Text style={styles.empRowName}>{emp.name}</Text>
+                                                {!ownRole && !!emp.role && (
+                                                    <Text style={{ fontSize: 11, color: colors.gray }}>{emp.role} · covering</Text>
+                                                )}
+                                            </View>
                                             {selected && <Ionicons name="checkmark-circle" size={20} color={colors.primary} />}
                                         </Pressable>
                                     );

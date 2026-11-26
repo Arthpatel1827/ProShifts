@@ -219,7 +219,7 @@ const badgeStyles = StyleSheet.create({
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export default function AIAssistantScreen({ navigation }: any) {
+export default function AIAssistantScreen({ navigation, route }: any) {
     const { user }    = useContext(AuthContext);
     const flatListRef = useRef<FlatList>(null);
 
@@ -227,7 +227,7 @@ export default function AIAssistantScreen({ navigation }: any) {
     const [input,         setInput]         = useState('');
     const [isTyping,      setIsTyping]      = useState(false);
     const [selectedLocId, setSelectedLocId] = useState<number | null>(
-        user?.primaryLocation?.id ?? null
+        route?.params?.locationId ?? user?.primaryLocation?.id ?? null
     );
     const [showCommands,  setShowCommands]  = useState(true);
 

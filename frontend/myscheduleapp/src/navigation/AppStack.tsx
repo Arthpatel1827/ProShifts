@@ -55,7 +55,7 @@ export type AppStackParamList = {
     ShiftDetail: { shiftId: number; locationId: number };
     ClockManagement: { locationId: number };
     ClockSettings: undefined;
-    AIAssistant: undefined;
+    AIAssistant: { locationId?: number } | undefined;
     EmployeeProfile: { userId: number; locationId: number };
     Analytics: { locationId?: number };
     AdminRequests: { locationId?: number };
