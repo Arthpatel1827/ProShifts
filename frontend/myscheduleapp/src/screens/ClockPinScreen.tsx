@@ -1,6 +1,7 @@
 // src/screens/ClockPinScreen.tsx
 // The employee's personal 4-digit PIN for the store's ProShifts Punch In tablet.
-// It's sent once over HTTPS and stored as a keyed hash; nobody (managers included) can see it.
+// Sent over HTTPS; stored as a keyed hash (to check it) and encrypted so only this person can
+// see it again on their profile. Managers never can.
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, StyleSheet, Pressable, TextInput, ActivityIndicator, Alert } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -95,7 +96,7 @@ export default function ClockPinScreen({ navigation }: any) {
                 <View style={styles.intro}>
                     <Ionicons name="keypad-outline" size={28} color={colors.primary} />
                     <Text style={styles.introText}>
-                        Your personal PIN for the punch-in tablet at work.{'\n'}Keep it to yourself — nobody else can see it, not even managers.
+                        Your personal PIN for the punch-in tablet at work.{'\n'}Only you can see it (on your profile) — not even managers.
                     </Text>
                 </View>
                 {status === null ? (

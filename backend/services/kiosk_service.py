@@ -9,7 +9,9 @@ PINs
     KIOSK_PIN_SECRET is its own secret (not the JWT one) and is required: without it the
     PIN features answer 503 KIOSK_NOT_CONFIGURED instead of hashing with something weaker.
   - Unique within a company, so a PIN identifies one person at the tablet.
-  - Never returned to anyone (managers see only whether one is set) and never logged.
+  - Also kept encrypted (Fernet; the key is derived from KIOSK_PIN_SECRET, separate from the
+    hash key) so the employee can see their own PIN in the app. Returned only to that
+    employee, never to managers, never logged. PINs set before this have no encrypted copy.
 
 Tablets
   - A manager sets a device up for a location; it gets a random token (stored hashed).
@@ -77,6 +79,25 @@ def pin_hash(comp_id: int, pin: str) -> str:
     return hmac.new(kiosk_secret(), f"{comp_id}:{pin}".encode(), hashlib.sha256).hexdigest()
 
 
+def _fernet():
+    import base64
+    from cryptography.fernet import Fernet
+    key = hashlib.sha256(b"proshifts-pin-display:" + kiosk_secret()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def encrypt_pin(pin: str) -> str:
+    return _fernet().encrypt(pin.encode()).decode()
+
+
+def decrypt_pin(token: str):
+    from cryptography.fernet import InvalidToken
+    try:
+        return _fernet().decrypt(token.encode()).decode()
+    except (InvalidToken, ValueError):
+        return None          # e.g. KIOSK_PIN_SECRET was changed since the PIN was set
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -87,7 +108,18 @@ class KioskService:
     def pin_status(self, user_id: int) -> dict:
         emps = Employment.query.filter_by(user_id=user_id, status="active").all()
         set_at = [e.kiosk_pin_set_at for e in emps if e.kiosk_pin_hash and e.kiosk_pin_set_at]
-        return {"is_set": bool(set_at), "set_at": max(set_at).isoformat() if set_at else None}
+        can_show = any(e.kiosk_pin_hash and e.kiosk_pin_encrypted for e in emps)
+        return {"is_set": bool(set_at), "set_at": max(set_at).isoformat() if set_at else None,
+                "can_show": can_show}
+
+    def reveal_pin(self, user_id: int) -> str:
+        """The employee's own PIN, for their profile. Nobody else can call this for them."""
+        for e in Employment.query.filter_by(user_id=user_id, status="active").all():
+            if e.kiosk_pin_hash and e.kiosk_pin_encrypted:
+                pin = decrypt_pin(e.kiosk_pin_encrypted)
+                if pin and hmac.compare_digest(pin_hash(e.comp_id, pin), e.kiosk_pin_hash):
+                    return pin
+        raise LookupError("Change your PIN once to see it here.")
 
     def set_pin(self, user_id: int, pin: str, confirm: str) -> dict:
         pin, confirm = str(pin or ""), str(confirm or "")
@@ -111,8 +143,10 @@ class KioskService:
                 # to map out everyone's PINs.
                 raise ValueError("That PIN isn't available. Choose another.")
         now = datetime.utcnow()
+        enc = encrypt_pin(pin)
         for e in emps:
             e.kiosk_pin_hash = pin_hash(e.comp_id, pin)
+            e.kiosk_pin_encrypted = enc
             e.kiosk_pin_set_at = now
         db.session.commit()
         log.info("clock-in PIN set by user %s", user_id)  # never the PIN
@@ -129,6 +163,7 @@ class KioskService:
             raise ValueError("Employee not found")
         for e in emps:
             e.kiosk_pin_hash = None
+            e.kiosk_pin_encrypted = None
             e.kiosk_pin_set_at = None
         db.session.commit()
         log.info("clock-in PIN of user %s reset by user %s", target_user_id, manager_user_id)
@@ -236,7 +271,12 @@ class KioskService:
         loc = dev.location or Location.query.get(dev.location_id)
         tz = tzu.location_tz(loc)
         people = []
-        for user, shift, status, since in self._today(dev):
+        rows = self._today(dev)
+        with_pin = {e.user_id for e in Employment.query.filter(
+            Employment.user_id.in_([u.user_id for u, *_ in rows] or [0]),
+            Employment.comp_id == loc.comp_id, Employment.status == "active",
+            Employment.kiosk_pin_hash.isnot(None)).all()}
+        for user, shift, status, since in rows:
             people.append({
                 "user_id": user.user_id,
                 "name": self._short_name(user),
@@ -246,17 +286,25 @@ class KioskService:
                 "status": status,
                 "since": tzu.format_local_time(since, tz) if since else None,
                 "options": self.ACTIONS[status],
+                # No PIN yet: the tablet asks a manager to approve with their own PIN.
+                "has_pin": user.user_id in with_pin,
             })
         return {"people": people, "now": tzu.format_local_time(tzu.utc_now(), tz)}
 
     # ── Punch ─────────────────────────────────────────────────────────────────
-    def punch(self, dev: KioskDevice, pin: str, action: str = "auto", user_id=None) -> dict:
+    def punch(self, dev: KioskDevice, pin: str, action: str = "auto", user_id=None,
+              manager_pin=None) -> dict:
         now = datetime.utcnow()
         if dev.locked_until and dev.locked_until > now:
             raise KioskLocked("Too many wrong PINs. Try again in a few minutes.")
         dev.last_seen_at = now
 
-        emp = self._identify(dev, pin, user_id)
+        approver = None
+        if manager_pin is not None and user_id is not None:
+            # Manager override for someone who hasn't created a PIN yet.
+            emp, approver = self._identify_override(dev, int(user_id), manager_pin)
+        else:
+            emp = self._identify(dev, pin, user_id)
         if not emp:
             dev.failed_attempts = (dev.failed_attempts or 0) + 1
             if dev.failed_attempts >= MAX_FAILS:
@@ -300,7 +348,8 @@ class KioskService:
         if action == "clock_in":
             shift = self._shift_to_clock_into(emp.user_id, dev.location_id, tz)
             entry = time_svc.clock_in(user_id=emp.user_id, shift_id=shift.shift_id, via_kiosk=True)
-            entry.notes = f"Punch-in tablet: {dev.name}"
+            entry.notes = f"Punch-in tablet: {dev.name}" + (
+                f" · approved by {self._short_name(approver.user)} (no PIN yet)" if approver else "")
             db.session.commit()
             done = "clocked_in"
         elif action == "clock_out":
@@ -321,8 +370,14 @@ class KioskService:
             done = "break_ended"
         else:
             raise ValueError("Unknown action")
-        log.info("kiosk device %s: %s for user %s", dev.device_id, done, emp.user_id)
+        if approver:
+            log.info("kiosk device %s: %s for user %s approved by user %s (no PIN yet)",
+                     dev.device_id, done, emp.user_id, approver.user_id)
+        else:
+            log.info("kiosk device %s: %s for user %s", dev.device_id, done, emp.user_id)
         extra = {"time": tzu.format_local_time(tzu.utc_now(), tz)}
+        if approver:
+            extra["approved_by"] = self._short_name(approver.user)
         if done == "break_started":
             extra["break_minutes"] = time_svc.get_clock_settings(emp.user_id).get("break_duration_mins")
         elif done == "break_ended":
@@ -369,6 +424,28 @@ class KioskService:
                              Shift.location_id == dev.location_id, Shift.status == "published")
                      .first())
         return emps[0] if scheduled else None
+
+    def _identify_override(self, dev: KioskDevice, user_id: int, manager_pin: str):
+        """(employee's job, approving manager's job) when a supervisor or above at this
+        store approves a punch for someone who hasn't created a PIN. (None, None) otherwise:
+        the person has a PIN (they must use it), the PIN isn't a leader's here, or the leader
+        is approving their own punch."""
+        from utils.roles import SUPERVISOR, emp_level
+        loc = dev.location or Location.query.get(dev.location_id)
+        pin = str(manager_pin or "")
+        if not loc or len(pin) != 4 or not pin.isdigit():
+            return None, None
+        person = Employment.query.filter_by(user_id=user_id, comp_id=loc.comp_id, status="active").all()
+        if not person or any(e.kiosk_pin_hash for e in person):
+            return None, None
+        mgr = Employment.query.filter_by(comp_id=loc.comp_id, location_id=dev.location_id, status="active",
+                                         kiosk_pin_hash=pin_hash(loc.comp_id, pin)).first()
+        if not mgr or mgr.user_id == user_id or emp_level(mgr) < SUPERVISOR:
+            return None, None
+        here = next((e for e in person if e.location_id == dev.location_id), None)
+        if not here and not any(r[0].user_id == user_id for r in self._today(dev)):
+            return None, None
+        return here or person[0], mgr
 
     @staticmethod
     def _shift_to_clock_into(user_id, location_id, tz) -> Shift:

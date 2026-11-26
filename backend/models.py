@@ -131,6 +131,9 @@ class Employment(db.Model):
     # (never the PIN), unique within the company so the tablet knows who it is.
     kiosk_pin_hash       = db.Column(Text, nullable=True, index=True)
     kiosk_pin_set_at     = db.Column(DateTime, nullable=True)
+    # The same PIN, encrypted (Fernet, key derived from KIOSK_PIN_SECRET), so the employee can
+    # see it on their own profile. Never sent to anyone else. NULL for PINs set before it existed.
+    kiosk_pin_encrypted  = db.Column(Text, nullable=True)
 
     user     = db.relationship("AppUser",  back_populates="employments")
     company  = db.relationship("Company",  back_populates="employments")

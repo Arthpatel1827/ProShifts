@@ -270,7 +270,8 @@ def test_today_lists_who_works_here_nearest_start_first(app, client, world):
     sam = people[0]
     assert sam["name"] == "Sam S." and sam["status"] == "not_started" and sam["options"] == ["clock_in"]
     assert sam["start"] and sam["end"] and sam["role"] is None
-    assert set(sam) == {"user_id", "name", "role", "start", "end", "status", "since", "options"}
+    assert set(sam) == {"user_id", "name", "role", "start", "end", "status", "since", "options", "has_pin"}
+    assert sam["has_pin"] is False
     assert client.get("/kiosk/today", headers={"X-Kiosk-Token": "nope"}).status_code == 401
 
 
@@ -360,3 +361,84 @@ def test_two_break_taps_at_once_make_one_break(app, client, world):
     with app.app_context():
         assert BreakEntry.query.filter(BreakEntry.break_end.is_(None)).count() == 1
     assert sorted(results) == [200, 400]
+
+
+# ── No PIN yet: manager override ─────────────────────────────────────────────
+def override(client, token, user_id, manager_pin, action="clock_in"):
+    return client.post("/kiosk/punch", headers={"X-Kiosk-Token": token},
+                       json={"user_id": user_id, "manager_pin": manager_pin, "action": action})
+
+
+def test_a_manager_clocks_in_someone_without_a_pin(app, client, world):
+    shift_now(world, world.staff_a, minutes_from_now=-5)
+    set_pin(client, world, world.manager_a, "5938")
+    token = tablet(client, world)
+    assert today(client, token)[0]["has_pin"] is False
+    r = override(client, token, world.staff_a, "5938")
+    assert r.status_code == 200, r.get_json()
+    body = r.get_json()
+    assert body["status"] == "clocked_in" and body["approved_by"] == "Max M." and body["first_name"] == "Sam"
+    with app.app_context():
+        e = TimeEntry.query.filter_by(user_id=world.staff_a).one()
+        assert "approved by Max M. (no PIN yet)" in e.notes
+
+
+def test_override_refused_for_staff_pins_own_punches_and_people_with_a_pin(app, client, world):
+    shift_now(world, world.staff_a, minutes_from_now=-5)
+    shift_now(world, world.manager_a, minutes_from_now=-5)
+    token = tablet(client, world)
+    set_pin(client, world, world.manager_a, "5938")
+    # The manager approving their own punch (they have a PIN, so it's refused anyway).
+    assert override(client, token, world.manager_a, "5938").get_json()["code"] == "INVALID_PIN"
+    # A team member's PIN can't approve.
+    with app.app_context():
+        from models import AppUser
+        from utils.security import hash_password
+        u = AppUser(username="t2@a.test", user_email="t2@a.test", user_password=hash_password("x" * 10), is_verified=True)
+        db.session.add(u); db.session.flush()
+        staff = Employment.query.filter_by(user_id=world.staff_a).first()
+        db.session.add(Employment(user_id=u.user_id, comp_id=world.comp_a, location_id=world.loc_a,
+                                  role_id=staff.role_id, status="active"))
+        db.session.commit()
+        t2 = u.user_id
+    set_pin(client, world, t2, "6274")
+    assert override(client, token, world.staff_a, "6274").get_json()["code"] == "INVALID_PIN"
+    # Once Sam has a PIN, nobody can punch for him with theirs.
+    set_pin(client, world, world.staff_a, "4827")
+    assert override(client, token, world.staff_a, "5938").get_json()["code"] == "INVALID_PIN"
+    with app.app_context():
+        assert TimeEntry.query.count() == 0
+        assert KioskDevice.query.first().failed_attempts == 3
+
+
+# ── Seeing your own PIN ──────────────────────────────────────────────────────
+def test_you_can_see_your_own_pin_and_nobody_else_can(app, client, world):
+    assert client.get("/kiosk/pin", headers=world.headers(world.staff_a)).get_json()["can_show"] is False
+    set_pin(client, world, world.staff_a, "4827")
+    assert client.get("/kiosk/pin", headers=world.headers(world.staff_a)).get_json()["can_show"] is True
+    r = client.get("/kiosk/pin/reveal", headers=world.headers(world.staff_a))
+    assert r.status_code == 200 and r.get_json() == {"pin": "4827"} and r.headers["Cache-Control"] == "no-store"
+    # A manager calling it gets their own (none), never Sam's.
+    r = client.get("/kiosk/pin/reveal", headers=world.headers(world.manager_a))
+    assert r.status_code == 404 and r.get_json()["code"] == "NOT_STORED"
+    with app.app_context():
+        e = Employment.query.filter_by(user_id=world.staff_a).first()
+        assert e.kiosk_pin_encrypted and "4827" not in e.kiosk_pin_encrypted
+
+
+def test_pins_set_before_this_change_ask_to_change_once(app, client, world):
+    set_pin(client, world, world.staff_a, "4827")
+    with app.app_context():
+        for e in Employment.query.filter_by(user_id=world.staff_a).all():
+            e.kiosk_pin_encrypted = None
+        db.session.commit()
+    r = client.get("/kiosk/pin/reveal", headers=world.headers(world.staff_a))
+    assert r.status_code == 404 and "Change your PIN once" in r.get_json()["error"]
+
+
+def test_a_manager_reset_clears_the_readable_copy_too(app, client, world):
+    set_pin(client, world, world.staff_a, "4827")
+    assert client.delete(f"/kiosk/pin/{world.staff_a}", headers=world.headers(world.manager_a)).status_code == 200
+    with app.app_context():
+        assert all(e.kiosk_pin_encrypted is None for e in Employment.query.filter_by(user_id=world.staff_a))
+    assert client.get("/kiosk/pin/reveal", headers=world.headers(world.staff_a)).status_code == 404

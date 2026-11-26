@@ -34,6 +34,19 @@ def pin_status():
     return jsonify(svc.pin_status(int(get_jwt_identity()))), 200
 
 
+@router.get("/pin/reveal")
+@jwt_required()
+@limiter.limit("20 per hour")
+def reveal_pin():
+    """The signed-in employee's own PIN (profile → Show). Never anyone else's."""
+    try:
+        resp = jsonify({"pin": svc.reveal_pin(int(get_jwt_identity()))})
+        resp.headers["Cache-Control"] = "no-store"
+        return resp, 200
+    except LookupError as e:
+        return jsonify({"error": str(e), "code": "NOT_STORED"}), 404
+
+
 @router.put("/pin")
 @jwt_required()
 @limiter.limit("10 per hour")
@@ -133,7 +146,8 @@ def punch():
         user_id = d.get("user_id")
         if user_id is not None and not str(user_id).isdigit():
             return jsonify({"error": INVALID_PIN, "code": "INVALID_PIN"}), 400
-        return jsonify(svc.punch(dev, d.get("pin"), d.get("action") or "auto", user_id)), 200
+        return jsonify(svc.punch(dev, d.get("pin"), d.get("action") or "auto", user_id,
+                                 manager_pin=d.get("manager_pin"))), 200
     except KioskLocked as e:
         return _err(e, 423)
     except ValueError as e:

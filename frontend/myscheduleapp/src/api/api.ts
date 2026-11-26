@@ -205,6 +205,8 @@ export const ShiftsAPI = {
 // ── Personal clock-in PIN (for the store's punch-in tablet) ───────────────────
 export const KioskAPI = {
     pinStatus: () => api.get('/kiosk/pin'),
+    // Your own PIN only (profile → Show). Never anyone else's.
+    revealPin: () => api.get('/kiosk/pin/reveal'),
     setPin: (pin: string, confirm: string) => api.put('/kiosk/pin', { pin, confirm }),
 };
 

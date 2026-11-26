@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-    ChevronRight, Coffee, Delete, Loader2, Lock, LogIn, LogOut, Play, Smile, CheckCircle2, XCircle,
+    ChevronRight, Coffee, Delete, KeyRound, Loader2, Lock, LogIn, LogOut, Play, Smile, CheckCircle2, XCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -11,6 +11,7 @@ type Action = "clock_in" | "break_start" | "break_end" | "clock_out";
 type Person = {
     user_id: number; name: string; role: string | null; start: string; end: string;
     status: "not_started" | "working" | "on_break"; since: string | null; options: Action[];
+    has_pin?: boolean;
 };
 type Screen =
     | { kind: "list" }
@@ -106,35 +107,43 @@ export default function KioskScreen() {
             const res = await fetch("/api/kiosk/punch", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ user_id: person.user_id, action, pin: code }),
+                // No PIN yet: the code typed is a manager's, approving this punch.
+                body: JSON.stringify(person.has_pin === false
+                    ? { user_id: person.user_id, action, manager_pin: code }
+                    : { user_id: person.user_id, action, pin: code }),
             });
             const body = await res.json().catch(() => ({}));
             if (res.status === 429) return go({ kind: "error", message: "Too many tries. Wait a minute and try again." }, ERROR_MS);
             if (res.status === 423) return go({ kind: "error", message: body.error ?? "Locked for a few minutes.", locked: true }, ERROR_MS);
             if (!res.ok && body.code === "INVALID_PIN") {
-                return go({ kind: "pin", person, action, error: "That PIN didn't match. Try again." });
+                return go({ kind: "pin", person, action, error: person.has_pin === false
+                    ? "That isn't a manager's PIN for this store. Try again."
+                    : "That PIN didn't match. Try again." });
             }
             if (!res.ok) return go({ kind: "error", message: body.error ?? "Something went wrong." }, ERROR_MS);
 
             const first = body.first_name ?? person.name.split(" ")[0];
+            const approved = body.approved_by
+                ? [`Approved by ${body.approved_by}`, "Set your PIN in the ProShifts app before your next punch."]
+                : [];
             const shift = body.shift ? `${body.shift.role ?? person.role ?? "Shift"} until ${body.shift.end}` : null;
             switch (body.status) {
                 case "clocked_in":
                     go({ kind: "done", tone: "success", title: `You're clocked in, ${first}`,
-                         lines: [body.time, shift, "Have a good shift."].filter(Boolean) as string[] }, DONE_MS);
+                         lines: [body.time, shift, ...(approved.length ? approved : ["Have a good shift."])].filter(Boolean) as string[] }, DONE_MS);
                     break;
                 case "break_started":
                     go({ kind: "done", tone: "break", title: `Enjoy your break, ${first}`,
                          lines: [`Started ${body.time}${body.break_minutes ? ` · ${body.break_minutes} min break` : ""}`,
-                                 "Tap your name and End break when you're back."] }, DONE_MS);
+                                 "Tap your name and End break when you're back.", ...approved] }, DONE_MS);
                     break;
                 case "break_ended":
                     go({ kind: "done", tone: "back", title: `Welcome back, ${first}`,
-                         lines: [body.break_length != null ? `Break was ${hm(body.break_length)}` : "", "You're back on the clock."].filter(Boolean) }, DONE_MS);
+                         lines: [body.break_length != null ? `Break was ${hm(body.break_length)}` : "", "You're back on the clock.", ...approved].filter(Boolean) }, DONE_MS);
                     break;
                 case "clocked_out":
                     go({ kind: "done", tone: "bye", title: `Thanks, ${first}. See you next time`,
-                         lines: [`Clocked out ${body.time}${body.worked_minutes != null ? ` · ${hm(body.worked_minutes)} worked` : ""}`] }, DONE_MS);
+                         lines: [`Clocked out ${body.time}${body.worked_minutes != null ? ` · ${hm(body.worked_minutes)} worked` : ""}`, ...approved] }, DONE_MS);
                     break;
                 default:
                     go({ kind: "error", message: "Something went wrong." }, ERROR_MS);
@@ -219,7 +228,12 @@ export default function KioskScreen() {
                                                     {p.name.split(" ").map((w) => w[0]).join("").slice(0, 2)}
                                                 </span>
                                                 <span className="min-w-0 flex-1">
-                                                    <span className="block truncate text-lg font-semibold text-foreground">{p.name}</span>
+                                                    <span className="flex items-center gap-2">
+                                                        <span className="truncate text-lg font-semibold text-foreground">{p.name}</span>
+                                                        {p.has_pin === false && (
+                                                            <span className="shrink-0 rounded-full bg-warning/15 px-2 py-0.5 text-xs font-medium text-warning">No PIN</span>
+                                                        )}
+                                                    </span>
                                                     <span className="block truncate text-sm text-muted-foreground">
                                                         {p.role ? `${p.role} · ` : ""}{p.start} – {p.end}
                                                     </span>
@@ -242,6 +256,11 @@ export default function KioskScreen() {
                     <div className="mx-auto w-full max-w-md text-center">
                         <h2 className="text-3xl font-bold">{screen.person.name}</h2>
                         <p className="mt-1 text-muted-foreground">{STATUS[screen.person.status](screen.person).text}</p>
+                        {screen.person.has_pin === false && (
+                            <p className="mt-3 rounded-xl bg-warning/10 px-4 py-2 text-sm text-foreground">
+                                No PIN created yet. A manager will need to approve this punch.
+                            </p>
+                        )}
                         <div className="mt-6 grid gap-3">
                             {screen.person.options.map((a, i) => {
                                 const { label, sub, Icon } = ACTION[a];
@@ -261,10 +280,27 @@ export default function KioskScreen() {
 
                 {screen.kind === "pin" && (
                     <div className="mx-auto flex w-full max-w-sm flex-col items-center">
-                        <p className="rounded-full bg-primary/10 px-4 py-1.5 text-sm font-medium text-primary">
-                            {ACTION[screen.action].verb} as {screen.person.name}
+                        {screen.person.has_pin === false ? (
+                            <>
+                                <span className="flex size-12 items-center justify-center rounded-full bg-warning/15 text-warning">
+                                    <KeyRound className="size-6" aria-hidden />
+                                </span>
+                                <p className="mt-2 text-xl font-semibold text-foreground">{screen.person.name.split(" ")[0]} hasn&apos;t created a PIN</p>
+                                <p className="mt-1 text-center text-sm text-muted-foreground">
+                                    Manager override needed. A manager or supervisor enters their own PIN.
+                                </p>
+                                <p className="mt-3 rounded-full bg-primary/10 px-4 py-1.5 text-sm font-medium text-primary">
+                                    {ACTION[screen.action].verb} {screen.person.name} · manager PIN
+                                </p>
+                            </>
+                        ) : (
+                            <p className="rounded-full bg-primary/10 px-4 py-1.5 text-sm font-medium text-primary">
+                                {ACTION[screen.action].verb} as {screen.person.name}
+                            </p>
+                        )}
+                        <p className="mt-4 text-lg font-medium text-foreground">
+                            {screen.person.has_pin === false ? "Manager's 4-digit PIN" : "Enter your 4-digit PIN"}
                         </p>
-                        <p className="mt-4 text-lg font-medium text-foreground">Enter your 4-digit PIN</p>
                         <div className="my-4 flex gap-4" aria-label={`${pin.length} of 4 digits entered`}>
                             {[0, 1, 2, 3].map((i) => (
                                 <span key={i} className={cn("size-5 rounded-full border-2 border-primary transition-colors", i < pin.length && "bg-primary")} />
