@@ -5,6 +5,7 @@ from models import ShiftSwap, ShiftAssignment, Shift, Employment, AppUser
 from services.notification_service import NotificationService
 from utils import timezones as tzu
 from utils.schedule_rules import check_placement
+from utils.roles import APPROVER_ROLES
 
 notif_svc = NotificationService()
 
@@ -544,7 +545,7 @@ class SwapService:
         emp = Employment.query.filter_by(
             user_id=user_id, location_id=location_id, status="active"
         ).first()
-        if not emp or (emp.role.name if emp.role else "").lower() not in ("owner", "manager"):
+        if not emp or (emp.role.name if emp.role else "").lower() not in APPROVER_ROLES:
             raise PermissionError("Manager access required.")
 
     @staticmethod
@@ -575,7 +576,7 @@ class SwapService:
 
     def _notify_managers_approval(self, swap: ShiftSwap, shift: Shift):
         emps = Employment.query.filter_by(location_id=shift.location_id, status="active").all()
-        managers = [e for e in emps if e.role and e.role.name.lower() in ("owner", "manager")]
+        managers = [e for e in emps if e.role and e.role.name.lower() in APPROVER_ROLES]
         req  = AppUser.query.get(swap.requesting_user_id)
         recv = AppUser.query.get(swap.receiving_user_id)
         for mgr in managers:

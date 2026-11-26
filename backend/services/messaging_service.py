@@ -8,6 +8,7 @@ from models import (
 )
 from services.notification_service import NotificationService
 from utils import timezones as tzu
+from utils.roles import APPROVER_ROLES
 
 notif_svc = NotificationService()
 
@@ -62,7 +63,7 @@ class MessagingService:
 
         # Private: only the location's managers to start with, as admins.
         for emp in Employment.query.filter_by(location_id=location_id, status='active').all():
-            if emp.role and emp.role.name.lower() in ('owner', 'manager'):
+            if emp.role and emp.role.name.lower() in APPROVER_ROLES:
                 db.session.add(ChannelMember(channel_id=channel.channel_id, user_id=emp.user_id, is_admin=True))
 
         return channel
@@ -82,7 +83,7 @@ class MessagingService:
         added = 0
         for uid, emp in active.items():
             if uid not in members:
-                is_admin = bool(emp.role and emp.role.name.lower() in ('owner', 'manager'))
+                is_admin = bool(emp.role and emp.role.name.lower() in APPROVER_ROLES)
                 db.session.add(ChannelMember(channel_id=general.channel_id, user_id=uid, is_admin=is_admin))
                 added += 1
         for uid, m in members.items():
@@ -395,7 +396,7 @@ class MessagingService:
             return None
         if channel.location_id:
             emp = Employment.query.filter_by(user_id=user_id, location_id=channel.location_id, status='active').first()
-            if emp and emp.role and emp.role.name.lower() in ('owner', 'manager'):
+            if emp and emp.role and emp.role.name.lower() in APPROVER_ROLES:
                 return 'manager'
         member = ChannelMember.query.filter_by(channel_id=channel.channel_id, user_id=user_id).first()
         if member and member.is_admin and self._active_at_channel(channel, user_id):
@@ -486,7 +487,7 @@ class MessagingService:
     def location_groups(self, location_id: int, user_id: int):
         """Groups at a location, for its managers (including ones they aren't in)."""
         emp = Employment.query.filter_by(user_id=user_id, location_id=location_id, status='active').first()
-        if not emp or not emp.role or emp.role.name.lower() not in ('owner', 'manager'):
+        if not emp or not emp.role or emp.role.name.lower() not in APPROVER_ROLES:
             raise PermissionError("Manager access required.")
         return Channel.query.filter(Channel.location_id == location_id,
                                     Channel.channel_type.in_(self.MANAGEABLE)).order_by(Channel.name).all()

@@ -208,6 +208,12 @@ class ShiftController:
         if not location_id:
             return jsonify({"error": "location_id is required"}), 400
         try:
+            # ?include_other_stores=1: owners and general managers also get the company's
+            # other stores' staff, for one-shift loans. The default answer is unchanged.
+            if request.args.get("include_other_stores") in ("1", "true"):
+                data = svc.roles_with_staff(caller_user_id=caller_id, location_id=location_id,
+                                            include_other_stores=True)
+                return jsonify(data), 200
             roles = svc.roles_with_staff(caller_user_id=caller_id, location_id=location_id)
             return jsonify({"roles": roles}), 200
         except PermissionError as e:

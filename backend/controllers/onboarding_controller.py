@@ -4,6 +4,7 @@ from flask_jwt_extended import get_jwt_identity
 from services.onboarding_service import OnboardingService
 from models import Employment, Location, OnboardingInvite
 from services.rbac_service import APPROVER_ROLES, require_location_role
+from utils.roles import GENERAL_MANAGER, MANAGER, OWNER, SUPERVISOR, level
 
 
 def _delivery(email_sent: bool, temp_password: str) -> dict:
@@ -49,8 +50,9 @@ class OnboardingController:
             return jsonify({"error": "Only an owner or manager at this location can invite staff"}), 403
         comp_id = admin_emp.comp_id
 
-        if position.lower() == "owner" and admin_emp.role.name.lower() != "owner":
-            return jsonify({"error": "Only an owner can invite another owner"}), 403
+        # Only an Owner can bring in another Owner or a General Manager.
+        if level(position) >= GENERAL_MANAGER and level(admin_emp.role) != OWNER:
+            return jsonify({"error": "Only an owner can invite an owner or general manager"}), 403
         if len(position) > 50:
             return jsonify({"error": "Role name is too long"}), 400
 
@@ -118,10 +120,12 @@ class OnboardingController:
         # more senior account.
         target_role = (target.role.name if target.role else "").lower()
         caller_role = (caller_emp.role.name if caller_emp.role else "").lower()
-        if target_role == "owner":
+        if level(target_role) == OWNER:
             return jsonify({"error": "Owners can't be re-invited."}), 403
-        if target_role in ("manager", "supervisor") and caller_role != "owner":
-            return jsonify({"error": "Only an owner can resend an invite to a manager or supervisor."}), 403
+        if level(target_role) == GENERAL_MANAGER and level(caller_role) != OWNER:
+            return jsonify({"error": "Only an owner can resend an invite to a general manager."}), 403
+        if level(target_role) in (MANAGER, SUPERVISOR) and level(caller_role) < GENERAL_MANAGER:
+            return jsonify({"error": "Only an owner or general manager can resend an invite to a manager or supervisor."}), 403
 
         if not OnboardingInvite.query.filter_by(email=target.user.user_email, location_id=location_id).first():
             return jsonify({"error": "This person wasn't invited by email, so there's no invite to resend. They can reset their password from the mobile app."}), 400

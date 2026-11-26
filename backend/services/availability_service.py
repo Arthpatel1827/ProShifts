@@ -4,6 +4,7 @@ from typing import Optional, Dict, Any, List, Literal
 from sqlalchemy.exc import IntegrityError
 from extensions import db
 from models import Availability, Employment
+from utils.roles import APPROVER_ROLES
 
 DayName = Literal["mon","tue","wed","thu","fri","sat","sun"]
 _ALLOWED_DAYS = ["mon","tue","wed","thu","fri","sat","sun"]
@@ -52,7 +53,7 @@ class AvailabilityService:
         # otherwise require privileged role in same company
         mgr = Employment.query.filter_by(user_id=caller_user_id, comp_id=emp.comp_id, status="active").first()
         role = (mgr.position or "").lower() if mgr else ""
-        if role not in ("owner", "manager", "admin"):
+        if role not in APPROVER_ROLES + ("admin",):
             raise ValueError("not authorized to create availability for this employee")
 
     def _assert_no_overlap(self, emp_id: int, day: str, start_t: time, end_t: time) -> None:

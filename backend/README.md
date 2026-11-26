@@ -75,6 +75,23 @@ file is not tracked by git, so pulling never updates it). Change the three Redis
 `127.0.0.1`, or delete them to use the built-in defaults, and restart. Docker is unaffected:
 the compose file sets `redis://redis:6379/...` itself.
 
+### Roles, stores and loans
+
+Role levels (`utils/roles.py`): **Owner > General Manager > Manager > Supervisor > team member**
+(Staff and every custom role such as Barista, Cashier, Cook). Anyone can be scheduled for a shift
+of their own level or below, never above; team members may cover each other's roles (the
+schedule warns). A **General Manager** has Owner powers (billing, pay, every store), except that
+only an Owner can make someone a General Manager or change an Owner/GM. Owners and General
+Managers automatically get access at every store of the company
+(`services/rbac_service.sync_owner_level_access`).
+
+Only Owners and General Managers see other stores' staff. They can **borrow** someone for one
+shift (assign them from another store; they stay on their own store's team, are costed at their
+own rate and can clock in there) or **move** someone permanently
+(`POST /admin/staff/<id>/transfer`; without `confirm` it returns a preview, including how many
+upcoming shifts at the old store are released). `GET /admin/analytics/employees` gives hours and
+cost per employee for one store and week.
+
 ### Demo data for local testing
 
 `python -m scripts.dev_data fresh` (run from `backend/` with the server's `.env`; in Docker see the

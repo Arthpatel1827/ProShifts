@@ -12,6 +12,7 @@ from utils.socket_events import (
     emit_shift_updated, emit_shift_assigned,
     emit_schedule_published, emit_labor_cost_update,
 )
+from utils.roles import MANAGER_ROLES
 
 notif_svc = NotificationService()
 
@@ -289,9 +290,13 @@ class ShiftService:
                       allow_outside_availability):
         """check_placement for each person against their schedule without this shift.
         Raises ScheduleConflict (hard) or NeedsAvailabilityOverride; returns the results."""
+        loans = {a.user_id: a.loaned_from_location_id
+                 for a in ShiftAssignment.query.filter_by(shift_id=shift_id).all()
+                 if a.loaned_from_location_id} if shift_id else {}
         results = [check_placement(user_id=uid, location_id=location_id, start=start, end=end,
                                    break_minutes=break_minutes, role_id=role_id,
-                                   ignore_shift_ids=[shift_id]) for uid in user_ids]
+                                   ignore_shift_ids=[shift_id],
+                                   loan_from_location_id=loans.get(uid)) for uid in user_ids]
         dicts = [p.to_dict() for p in results]
         errors = [e["message"] for p in results for e in p.errors]
         if errors:
@@ -376,16 +381,19 @@ class ShiftService:
             raise ValueError("Cannot assign staff to a cancelled shift")
         if ShiftAssignment.query.filter_by(shift_id=shift_id, user_id=user_id).first():
             raise ValueError("User is already assigned to this shift")
+        loan_from = self._loan_source(caller_user_id, user_id, shift.location_id)
         # The same rules as moves and swaps (utils/schedule_rules.py).
         p = check_placement(user_id=user_id, location_id=shift.location_id,
                             start=shift.start_time, end=shift.end_time,
-                            break_minutes=shift.break_minutes, role_id=shift.role_id)
+                            break_minutes=shift.break_minutes, role_id=shift.role_id,
+                            loan_from_location_id=loan_from)
         if p.errors:
             raise ValueError(p.errors[0]["message"])
         if p.availability and not allow_outside_availability:
             raise OutsideAvailability(p.availability)
         assignment = ShiftAssignment(
-            shift_id=shift_id, user_id=user_id, assigned_by=caller_user_id
+            shift_id=shift_id, user_id=user_id, assigned_by=caller_user_id,
+            loaned_from_location_id=loan_from,
         )
         db.session.add(assignment)
         db.session.commit()
@@ -394,11 +402,33 @@ class ShiftService:
             user_id=user_id,
             notif_type="shift_assigned",
             title="New Shift",
-            body=f"You have been scheduled for {tzu.shift_local_str(shift, '%A, %b %d at %I:%M %p')}.",
+            body=(f"You have been scheduled for {tzu.shift_local_str(shift, '%A, %b %d at %I:%M %p')}"
+                  + (f" at {shift.location.loc_name}." if loan_from and shift.location else ".")),
             data={"shift_id": shift_id},
         )
         assignment._warnings = [w["message"] for w in p.warnings]
         return assignment
+
+    @staticmethod
+    def _loan_source(caller_user_id, user_id, location_id):
+        """None for someone who works at this store. For someone from another store of the
+        company: their store's id, if the caller is an owner or general manager (managers
+        don't see other stores' schedules, so they can't borrow). Otherwise None, and the
+        usual "not an employee at this location" rule applies."""
+        from utils.roles import GENERAL_MANAGER, emp_level
+        if Employment.query.filter_by(user_id=user_id, location_id=location_id, status="active").first():
+            return None
+        caller = Employment.query.filter_by(user_id=caller_user_id, location_id=location_id,
+                                            status="active").first()
+        if not caller or emp_level(caller) < GENERAL_MANAGER:
+            return None
+        home = (Employment.query.filter(Employment.user_id == user_id,
+                                        Employment.comp_id == caller.comp_id,
+                                        Employment.status == "active",
+                                        Employment.location_id.isnot(None),
+                                        Employment.location_id != location_id)
+                .order_by(Employment.emp_id).first())
+        return home.location_id if home else None
 
     def unassign_user(self, *, shift_id, user_id, caller_user_id):
         shift = Shift.query.get(shift_id)
@@ -713,27 +743,36 @@ class ShiftService:
         return existing is not None
 
     # ── Roles with assignable staff (for week-wise UI) ────────────────────────
-    def roles_with_staff(self, *, caller_user_id, location_id):
+    def roles_with_staff(self, *, caller_user_id, location_id, include_other_stores=False):
+        """Roles at this store with the people who hold them.
+
+        Every role and person carries a `level` (utils/roles.py) so the schedule can offer each
+        role to everyone allowed to work it: people of that level or above, and any team member
+        for a team role. With include_other_stores, an owner or general manager also gets the
+        company's other stores' staff (for one-shift loans); for anyone else it's empty.
+        """
+        from utils.roles import GENERAL_MANAGER, emp_level, level
         self._assert_member(caller_user_id, location_id)
 
         roles = Role.query.filter_by(location_id=location_id).order_by(Role.name.asc()).all()
         emps  = Employment.query.filter_by(location_id=location_id, status="active").all()
 
+        def person(e):
+            return {"user_id": e.user.user_id, "name": e.user.display_name or e.user.username,
+                    "role": e.role.name if e.role else None, "level": emp_level(e)}
+
         by_role = {}
         for e in emps:
             if not e.user:
                 continue
-            by_role.setdefault(e.role_id, []).append({
-                "user_id": e.user.user_id,
-                "name":    e.user.display_name or e.user.username,
-                "role":    e.role.name if e.role else None,
-            })
+            by_role.setdefault(e.role_id, []).append(person(e))
 
         result = []
         for role in roles:
             result.append({
                 "role_id":   role.role_id,
                 "role_name": role.name,
+                "level":     level(role),
                 "employees": by_role.get(role.role_id, []),
             })
 
@@ -742,10 +781,25 @@ class ShiftService:
             result.append({
                 "role_id":   None,
                 "role_name": "Unassigned",
+                "level":     1,
                 "employees": no_role,
             })
 
-        return result
+        if not include_other_stores:
+            return result
+        caller = Employment.query.filter_by(user_id=caller_user_id, location_id=location_id,
+                                            status="active").first()
+        others = []
+        if caller and emp_level(caller) >= GENERAL_MANAGER:
+            here = {e.user_id for e in emps}
+            for loc in (Location.query.filter(Location.comp_id == caller.comp_id,
+                                              Location.loc_id != location_id)
+                        .order_by(Location.loc_name).all()):
+                people = [person(e) for e in Employment.query.filter_by(location_id=loc.loc_id, status="active").all()
+                          if e.user and e.user_id not in here and emp_level(e) < GENERAL_MANAGER]
+                others.append({"location_id": loc.loc_id, "location_name": loc.loc_name,
+                               "employees": sorted(people, key=lambda x: x["name"] or "")})
+        return {"roles": result, "other_stores": others}
 
     # ── Publish ───────────────────────────────────────────────────────────────
     def publish_week(self, *, caller_user_id, location_id, week_start):
@@ -862,6 +916,14 @@ class ShiftService:
             for e in Employment.query.filter_by(location_id=location_id, status="active").all()
             if e.hourly_rate is not None
         }
+        # People borrowed from another store for a shift: the rate of their own job there.
+        for shift in shifts:
+            for a in shift.assignments:
+                if a.loaned_from_location_id and a.user_id not in rates:
+                    home = Employment.query.filter_by(user_id=a.user_id, location_id=a.loaned_from_location_id,
+                                                      status="active").first()
+                    if home and home.hourly_rate is not None:
+                        rates[a.user_id] = float(home.hourly_rate)
         total_minutes = 0.0
         total_cost    = 0.0
         unassigned_minutes = 0.0
@@ -908,7 +970,9 @@ class ShiftService:
                 for b in shift.breaks
             ],
             "assignments": [
-                {"user_id": a.user_id, "assigned_at": a.assigned_at.isoformat()}
+                {"user_id": a.user_id, "assigned_at": a.assigned_at.isoformat(),
+                 "name": (a.user.display_name or a.user.username) if a.user else None,
+                 "loaned_from_location_id": a.loaned_from_location_id}
                 for a in shift.assignments
             ],
         }
@@ -929,7 +993,7 @@ class ShiftService:
         ).first()
         if not emp:
             raise PermissionError("Not an employee at this location")
-        if (emp.role.name if emp.role else "").lower() not in ("owner", "manager", "supervisor"):
+        if (emp.role.name if emp.role else "").lower() not in MANAGER_ROLES:
             raise PermissionError("Manager or above required")
 
     @staticmethod

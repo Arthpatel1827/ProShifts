@@ -47,6 +47,12 @@ def get_employee_profile(user_id: int):
     return admin.get_employee_profile(user_id)
 
 
+@admin_bp.post("/staff/<int:user_id>/transfer")
+@jwt_required()
+def transfer_employee(user_id: int):
+    return admin.transfer_employee(user_id)
+
+
 @admin_bp.put("/staff/<int:user_id>/profile")
 @jwt_required()
 def update_employee_profile(user_id: int):

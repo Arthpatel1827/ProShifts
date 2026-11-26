@@ -75,3 +75,13 @@ def test_when_the_email_goes_out_no_password_comes_back(app, client, world, monk
     monkeypatch.setattr(OnboardingService, "_send_credentials", staticmethod(lambda **_kw: True))
     result = _invite(client, world, "mailed@example.test", world.loc_a).get_json()["data"]["sendOnboardingInvite"]
     assert result["emailSent"] is True and result["tempPassword"] is None
+
+
+def test_a_manager_cannot_invite_a_general_manager_over_graphql(app, client, world):
+    body = client.post("/graphql", headers=world.headers(world.manager_a), json={
+        "query": MUTATION,
+        "variables": {"email": "gm@example.test", "locationId": world.loc_a, "position": "General Manager"},
+    }).get_json()
+    assert "Only an owner" in body["errors"][0]["message"]
+    with app.app_context():
+        assert not AppUser.query.filter_by(user_email="gm@example.test").first()

@@ -3,6 +3,7 @@ from flask import jsonify, request
 from flask_jwt_extended import get_jwt_identity
 from services.messaging_service import MessagingService
 from models import Employment, Message
+from utils.roles import APPROVER_ROLES, MANAGER_ROLES
 
 svc = MessagingService()
 
@@ -41,7 +42,7 @@ class MessagingController:
         try:
             user_id = int(get_jwt_identity())
             emp     = Employment.query.filter_by(user_id=user_id, status="active").first()
-            if not emp or (emp.role.name if emp.role else "").lower() not in ("owner", "manager"):
+            if not emp or (emp.role.name if emp.role else "").lower() not in APPROVER_ROLES:
                 return jsonify({"error": "Only managers can create groups"}), 403
 
             data         = request.get_json(silent=True) or {}
@@ -95,7 +96,7 @@ class MessagingController:
                 return jsonify({"error": "location_id required"}), 400
             # Only for a location the caller manages.
             mgr = Employment.query.filter_by(user_id=user_id, location_id=int(location_id), status="active").first()
-            if not mgr or (mgr.role.name if mgr.role else "").lower() not in ("owner", "manager", "supervisor"):
+            if not mgr or (mgr.role.name if mgr.role else "").lower() not in MANAGER_ROLES:
                 return jsonify({"error": "Manager access required"}), 403
             svc.setup_location_channels(int(location_id), user_id)
             return jsonify({"message": "Channels initialized"}), 200

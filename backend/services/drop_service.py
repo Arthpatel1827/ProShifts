@@ -4,6 +4,7 @@ from extensions import db
 from models import ShiftDrop, ShiftAssignment, Shift, Employment, AppUser
 from services.notification_service import NotificationService
 from utils import timezones as tzu
+from utils.roles import APPROVER_ROLES
 
 notif_svc = NotificationService()
 
@@ -127,7 +128,7 @@ class DropService:
         emp = Employment.query.filter_by(
             user_id=user_id, location_id=location_id, status="active"
         ).first()
-        if not emp or (emp.role.name if emp.role else "").lower() not in ("owner", "manager"):
+        if not emp or (emp.role.name if emp.role else "").lower() not in APPROVER_ROLES:
             raise PermissionError("Manager access required.")
 
     def _notify_managers(self, drop: ShiftDrop, shift: Shift):
@@ -136,7 +137,7 @@ class DropService:
         ).all()
         manager_emps = [
             e for e in emps
-            if e.role and e.role.name.lower() in ("owner", "manager")
+            if e.role and e.role.name.lower() in APPROVER_ROLES
         ]
         employee = AppUser.query.get(drop.user_id)
         name = employee.display_name or employee.username

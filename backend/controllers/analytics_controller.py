@@ -251,3 +251,19 @@ class AnalyticsController:
             'hours_by_role':      hours_by_role,
             'late_list':          late_list[:10],
         }), 200
+
+    # GET /admin/analytics/employees?location_id=&week_start=YYYY-MM-DD
+    def employee_hours(self):
+        from services.employee_hours_service import employee_hours
+        manager_id  = int(get_jwt_identity())
+        location_id = request.args.get('location_id', type=int)
+        if not location_id:
+            return jsonify({'error': 'location_id required'}), 400
+        _emp, err_resp, err_code = self._check_permission(manager_id, location_id)
+        if err_resp:
+            return err_resp, err_code
+        week_start = request.args.get('week_start')
+        if week_start and not tzu.parse_date(week_start):
+            return jsonify({'error': 'week_start must be YYYY-MM-DD'}), 400
+        return jsonify(employee_hours(location_id, week_start)), 200
+

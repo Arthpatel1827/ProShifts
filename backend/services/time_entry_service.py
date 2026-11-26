@@ -7,7 +7,7 @@ from typing import Optional, List, Dict, Any
 from extensions import db
 from utils import timezones as tzu
 from models import TimeEntry, BreakEntry, Shift, ShiftAssignment, Company, Employment, TimeEntryAudit
-
+from utils.roles import APPROVER_ROLES, MANAGER_ROLES, OWNER_ROLES
 
 class TimeEntryService:
 
@@ -531,7 +531,7 @@ class TimeEntryService:
                 break
         if not mgr:
             raise PermissionError("Only an owner or manager at this employee's location can correct their time")
-        if not for_read and entry.user_id == manager_user_id and mgr.role.name.lower() != "owner":
+        if not for_read and entry.user_id == manager_user_id and mgr.role.name.lower() not in OWNER_ROLES:
             raise PermissionError("You can't correct your own time entries; ask an owner")
         return entry, tzu.location_tz_by_id(mgr.location_id)
 
@@ -672,7 +672,7 @@ class TimeEntryService:
             user_id=manager_user_id, status="active"
         ).first()
         if not mgr_emp or (mgr_emp.role.name if mgr_emp.role else "").lower() \
-                not in ("owner", "manager", "supervisor"):
+                not in MANAGER_ROLES:
             raise PermissionError("Manager access required.")
 
         tgt_emp = Employment.query.filter_by(

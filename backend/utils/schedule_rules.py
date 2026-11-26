@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from extensions import db
 from utils import timezones as tzu
 from utils.availability import availability_conflict
+from utils import roles
 
 
 @dataclass
@@ -108,13 +109,17 @@ def _fmt_shift(shift, tz) -> str:
 
 
 def check_placement(*, user_id, location_id, start, end, break_minutes=0, role_id=None,
-                    ignore_shift_ids=(), extra_hours=0.0, extra_spans=()) -> Placement:
+                    ignore_shift_ids=(), extra_hours=0.0, extra_spans=(),
+                    loan_from_location_id=None) -> Placement:
     """Would `user_id` working [start, end) at `location_id` be allowed?
 
     ignore_shift_ids: shifts this person gives up in the same change (swap / move).
     extra_spans:      other shifts they gain in the same change, [(start, end)], so a
                       change that adds two shifts is checked against both.
     extra_hours:      paid hours they gain elsewhere in the same change (same week).
+    loan_from_location_id: the person's own store when they cover this one shift at another
+                      store of the company (a loan); their job there sets role level, max
+                      hours and availability.
     """
     from flask import current_app
     from models import Employment, Role
@@ -123,7 +128,13 @@ def check_placement(*, user_id, location_id, start, end, break_minutes=0, role_i
     tz = tzu.location_tz_by_id(location_id)
     p = Placement(user_id=user_id)
 
-    emp = Employment.query.filter_by(user_id=user_id, location_id=location_id, status="active").first()
+    home_location_id = loan_from_location_id or location_id
+    emp = Employment.query.filter_by(user_id=user_id, location_id=home_location_id, status="active").first()
+    if emp and loan_from_location_id:
+        from models import Location
+        here = Location.query.get(location_id)
+        if not here or here.comp_id != emp.comp_id:
+            emp = None   # loans only between stores of the same company
     if not emp:
         # Same message for unknown users and other companies' users: nothing leaks.
         p.errors.append({"code": "NOT_ACTIVE", "message": "User is not an active employee at this location"})
@@ -148,17 +159,25 @@ def check_placement(*, user_id, location_id, start, end, break_minutes=0, role_i
     if approved_time_off_on(user_id, days):
         p.errors.append({"code": "TIME_OFF", "message": f"{who} has approved time off on this day"})
 
-    p.availability = availability_conflict(user_id, location_id, start, end)
+    p.availability = availability_conflict(user_id, home_location_id, start, end)
 
-    # Leaders can cover any role; anyone else on a shift for a different role is flagged.
+    # Role levels (utils/roles.py): anyone can work a shift for their own level or below, never
+    # above. Team members covering a different team role is allowed but flagged.
     if role_id is not None and emp.role_id != role_id:
         role = Role.query.get(role_id)
-        leader = bool(emp.role and emp.role.name.lower() in ("owner", "manager", "supervisor"))
-        if role and not leader:
-            p.warnings.append({
-                "code": "ROLE_MISMATCH",
-                "message": f"{who}'s role is {emp.role.name if emp.role else 'unset'}, this shift is for {role.name}",
-            })
+        if role:
+            mine, theirs = roles.emp_level(emp), roles.level(role)
+            if theirs > mine:
+                p.errors.append({
+                    "code": "ROLE_TOO_SENIOR",
+                    "message": f"{who} is {emp.role.name if emp.role else 'unset'} and can't work a {role.name} shift "
+                               f"(only their own level or below)",
+                })
+            elif mine == roles.TEAM:
+                p.warnings.append({
+                    "code": "ROLE_MISMATCH",
+                    "message": f"{who}'s role is {emp.role.name if emp.role else 'unset'}, this shift is for {role.name}",
+                })
 
     monday = tzu.week_monday(s_loc.date())
     total = week_paid_hours(user_id, tz, monday, ignore_shift_ids) + extra_hours + paid_hours(start, end, break_minutes)

@@ -219,6 +219,10 @@ class ShiftAssignment(db.Model):
     user_id     = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), primary_key=True)
     assigned_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
     assigned_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id"), nullable=True)
+    # Set when someone from another store of the company covers this one shift (a loan):
+    # the store they normally work at. Only owners and general managers can arrange it.
+    loaned_from_location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="SET NULL"),
+                                        nullable=True)
 
     shift            = db.relationship("Shift",   back_populates="assignments")
     user             = db.relationship("AppUser", back_populates="shift_assignments", foreign_keys=[user_id])

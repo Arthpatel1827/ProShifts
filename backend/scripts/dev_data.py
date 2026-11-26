@@ -305,8 +305,8 @@ def add_store(password, today=None, now=None):
     floater = AppUser.query.filter_by(user_email=staff_email(FLOATER[0])).first()
     db.session.rollback()
 
-    # The store, its system roles (the same ones the sign-up wizard creates) and an Owner
-    # employment for every owner: in ProShifts a manager's rights are per location.
+    # The store and its system roles (the same ones the sign-up wizard creates); owners and
+    # general managers then get access to it (manager rights in ProShifts are per store).
     loc = Location(comp_id=comp.comp_id, loc_name=STORE_2["name"],
                    loc_address=f"{STORE_2['address']}, 00000", timezone=STORE_2["timezone"])
     db.session.add(loc)
@@ -316,10 +316,10 @@ def add_store(password, today=None, now=None):
         roles[name] = Role(name=name, location_id=loc.loc_id, is_system=True, created_by=owner_ids[0])
         db.session.add(roles[name])
     db.session.flush()
-    for uid in owner_ids:
-        db.session.add(Employment(user_id=uid, comp_id=comp.comp_id, location_id=loc.loc_id,
-                                  role_id=roles["Owner"].role_id, status="active"))
     db.session.commit()
+    # Owners and general managers get access here the same way the app gives it.
+    from services.rbac_service import sync_owner_level_access
+    sync_owner_level_access(comp.comp_id)
     loc_id, loc_name = loc.loc_id, loc.loc_name
 
     floaters = [(floater.user_id, *FLOATER[1:])] if floater else []

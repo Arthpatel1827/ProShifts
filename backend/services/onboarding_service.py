@@ -100,6 +100,12 @@ class OnboardingService:
             import logging
             logging.getLogger(__name__).exception("Couldn't add the new employee to #general")
 
+        # A new Owner or General Manager manages every store of the company.
+        from utils.roles import GENERAL_MANAGER, level
+        if level(role) >= GENERAL_MANAGER:
+            from services.rbac_service import sync_owner_level_access
+            sync_owner_level_access(company.comp_id)
+
         email_sent = self._send_credentials(
             email=normalized_email, temp_password=temp_password, company=company, location=location
         )

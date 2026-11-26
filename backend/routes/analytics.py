@@ -11,3 +11,9 @@ ctrl         = AnalyticsController()
 @jwt_required()
 def get_analytics():
     return ctrl.get_analytics()
+
+
+@analytics_bp.get('/employees')
+@jwt_required()
+def employee_hours():
+    return ctrl.employee_hours()
