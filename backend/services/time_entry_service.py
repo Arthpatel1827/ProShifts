@@ -314,6 +314,7 @@ class TimeEntryService:
             "start_time": shift.start_time.isoformat(),
             "end_time":   shift.end_time.isoformat(),
             "location":   shift.location.loc_name if shift.location else "",
+            "timezone":   shift.location.timezone if shift.location else None,
         }
 
     # ── Get clock settings for user's company ─────────────────────────────────

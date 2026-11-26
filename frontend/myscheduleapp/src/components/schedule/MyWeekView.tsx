@@ -95,9 +95,14 @@ export default function MyWeekView() {
                             <Pressable key={s.shift_id} onPress={() => setOpen(s)} style={styles.todayRow}>
                                 <View style={[styles.dot, { backgroundColor: c.solid }]} />
                                 <Text style={styles.todayTime}>
-                                    {dateKeyIn(s.start_time, tz) < today ? 'Until ' : `${timeIn(s.start_time, tz)} – `}{timeIn(s.end_time, tz)}
+                                    {dateKeyIn(s.start_time, tz) < today ? 'Until ' : `${timeIn(s.start_time, s.timezone ?? tz)} – `}{timeIn(s.end_time, s.timezone ?? tz)}
                                 </Text>
-                                <Text style={styles.todayRole} numberOfLines={1}>{s.role ?? 'Shift'}</Text>
+                                <View style={{ flex: 1, minWidth: 0 }}>
+                                    <Text style={styles.todayRole} numberOfLines={1}>{s.role ?? 'Shift'}</Text>
+                                    {!!s.location_name && (
+                                        <Text style={styles.todayStore} numberOfLines={1}>{s.location_name}</Text>
+                                    )}
+                                </View>
                                 <Ionicons name="chevron-forward" size={16} color={colors.gray} />
                             </Pressable>
                         );
@@ -142,7 +147,7 @@ export default function MyWeekView() {
                         <Pressable style={styles.sheet} onPress={() => {}}>
                             <View style={[styles.sheetBar, { backgroundColor: roleColor(open.role).solid }]} />
                             <Text style={styles.sheetDate}>{formatKey(dateKeyIn(open.start_time, tz), { weekday: 'long', month: 'long', day: 'numeric' })}</Text>
-                            <Text style={styles.sheetTime}>{timeIn(open.start_time, tz)} – {timeIn(open.end_time, tz)}
+                            <Text style={styles.sheetTime}>{timeIn(open.start_time, open.timezone ?? tz)} – {timeIn(open.end_time, open.timezone ?? tz)}
                                 {dateKeyIn(open.end_time, tz) !== dateKeyIn(open.start_time, tz) ? '  (ends next day)' : ''}</Text>
                             <Detail icon="briefcase-outline" label="Role" value={open.role ?? 'Any role'} />
                             <Detail icon="location-outline" label="Location" value={open.location_name ?? '—'} />
@@ -181,6 +186,7 @@ const styles = StyleSheet.create({
     todayLabel: { fontSize: 10, fontWeight: '800', color: colors.primary, letterSpacing: 1 },
     todayRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     todayTime: { fontSize: 15, fontWeight: '800', color: colors.text },
+    todayStore: { fontSize: 11, color: colors.gray, marginTop: 1 },
     todayRole: { flex: 1, fontSize: 13, color: colors.gray },
     todayOff: { fontSize: 13, color: colors.text },
     dot: { width: 10, height: 10, borderRadius: 5 },
