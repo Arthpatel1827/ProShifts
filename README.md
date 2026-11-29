@@ -65,6 +65,13 @@ editing `.env`, apply it with `docker compose up -d`.
 Then run `docker compose up -d`. `AI_MODEL=` picks a different model from the provider's list. Without it the AI
 screens say "AI isn't configured on this server". AI answers can take 10–60 s.
 
+**Publish later and auto-schedule.** On the Schedule screen (web and phone) a manager can
+publish a week now or pick a day and time, and turn on auto-schedule per store: every week at
+the chosen day and time, next week is published by itself (copied from this week with the same
+people when it is empty). The Docker `worker` runs the every-minute timer (`celery ... worker -B`).
+Outside Docker, run it next to the API from `backend/`:
+`celery -A workers.celery_app:celery worker -B --loglevel=info` (on Windows add `--pool=solo`).
+
 **Starting over with demo data (development only).** `backend/scripts/dev_data.py` erases the
 database and loads a clearly labelled demo business, so every screen has something in it:
 

@@ -163,3 +163,55 @@ export async function getWeekStatus(locationId: number, weekStart: string): Prom
     const res = await api.get<{ items: WeekStatusItem[] }>(`/shifts/week-status${qs({ location_id: locationId, week_start: weekStart })}`);
     return res.items;
 }
+
+// ── Publish later / auto-schedule ────────────────────────────────────────────
+export type ScheduledPublish = {
+    publish_id: number;
+    location_id: number;
+    week_start: string;
+    publish_at: string;
+    /** In store time, e.g. "Fri Mar 5, 8:30 AM". */
+    publish_at_label: string;
+    source: "manual" | "auto";
+    status: "pending" | "done" | "failed" | "cancelled";
+    result?: { published?: number; copied?: number; reason?: string; left_off?: { name: string | null; shift: string; reason: string }[] } | null;
+};
+
+export type AutoScheduleSettings = {
+    location_id: number;
+    enabled: boolean;
+    /** 0 = Monday. */
+    weekday: number;
+    weekday_name: string;
+    /** HH:MM, store time. */
+    time: string;
+    timezone: string;
+    next_run_at: string | null;
+    next_run_label: string | null;
+    next_week_start: string | null;
+    last_run: ScheduledPublish | null;
+};
+
+/** publishAt is store wall-clock time, "YYYY-MM-DDTHH:MM". */
+export async function schedulePublish(locationId: number, weekStart: string, publishAt: string): Promise<ScheduledPublish> {
+    return api.post<ScheduledPublish>("/shifts/scheduled-publish", {
+        location_id: locationId, week_start: weekStart, publish_at: publishAt,
+    });
+}
+
+export async function listScheduledPublishes(locationId: number): Promise<ScheduledPublish[]> {
+    const res = await api.get<{ scheduled: ScheduledPublish[] }>(`/shifts/scheduled-publish${qs({ location_id: locationId })}`);
+    return res.scheduled;
+}
+
+export async function cancelScheduledPublish(publishId: number): Promise<ScheduledPublish> {
+    return api.delete<ScheduledPublish>(`/shifts/scheduled-publish/${publishId}`);
+}
+
+export async function getAutoSchedule(locationId: number): Promise<AutoScheduleSettings> {
+    return api.get<AutoScheduleSettings>(`/shifts/auto-schedule${qs({ location_id: locationId })}`);
+}
+
+export async function saveAutoSchedule(body: { location_id: number; enabled: boolean; weekday: number; time: string }): Promise<AutoScheduleSettings> {
+    return api.put<AutoScheduleSettings>("/shifts/auto-schedule", body);
+}

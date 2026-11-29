@@ -180,6 +180,22 @@ export const ShiftsAPI = {
     publish: (location_id: number, week_start: string) =>
         api.post('/shifts/publish', { location_id, week_start }),
 
+    // Publish later: publish_at is store time, "YYYY-MM-DDTHH:MM".
+    schedulePublish: (location_id: number, week_start: string, publish_at: string) =>
+        api.post<ScheduledPublish>('/shifts/scheduled-publish', { location_id, week_start, publish_at }),
+
+    scheduledPublishes: (location_id: number) =>
+        api.get<{ scheduled: ScheduledPublish[] }>('/shifts/scheduled-publish', { params: { location_id } }),
+
+    cancelScheduledPublish: (publish_id: number) =>
+        api.delete<ScheduledPublish>(`/shifts/scheduled-publish/${publish_id}`),
+
+    autoSchedule: (location_id: number) =>
+        api.get<AutoScheduleSettings>('/shifts/auto-schedule', { params: { location_id } }),
+
+    setAutoSchedule: (body: { location_id: number; enabled: boolean; weekday?: number; time?: string }) =>
+        api.put<AutoScheduleSettings>('/shifts/auto-schedule', body),
+
     laborCost: (location_id: number, week_start: string, hourly_rate?: number) =>
         api.get('/shifts/labor-cost', { params: { location_id, week_start, hourly_rate } }),
 
@@ -483,4 +499,28 @@ export const MessagingAPI = {
 
     reactToMessage: (message_id: number, emoji: string) =>
         api.post(`/messaging/messages/${message_id}/react`, { emoji }),
+};
+// ── Publish later / auto-schedule ────────────────────────────────────────────
+export type ScheduledPublish = {
+    publish_id: number;
+    location_id: number;
+    week_start: string;
+    publish_at: string;          // UTC ISO
+    publish_at_label: string;    // in store time, e.g. "Fri Mar 5, 8:30 AM"
+    source: 'manual' | 'auto';
+    status: 'pending' | 'done' | 'failed' | 'cancelled';
+    result?: { published?: number; copied?: number; left_off?: { name: string | null; shift: string; reason: string }[]; reason?: string } | null;
+};
+
+export type AutoScheduleSettings = {
+    location_id: number;
+    enabled: boolean;
+    weekday: number;             // 0 = Monday
+    weekday_name: string;
+    time: string;                // HH:MM store time
+    timezone: string;
+    next_run_at: string | null;
+    next_run_label: string | null;
+    next_week_start: string | null;
+    last_run: ScheduledPublish | null;
 };

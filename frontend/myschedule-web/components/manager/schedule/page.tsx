@@ -1,7 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { CalendarDays, CopyPlus, GanttChart, Plus, Rows3, Send, Sparkles, Users } from "lucide-react";
+import { CalendarDays, Clock, CopyPlus, GanttChart, Plus, Repeat, Rows3, Send, Sparkles, Users } from "lucide-react";
+import { AutoScheduleDialog, PublishDialog } from "@/components/manager/schedule/publish-dialogs";
 import { WeekNav } from "@/components/manager/schedule/week-nav";
 import { WeekGrid } from "@/components/manager/schedule/week-grid";
 import { ShiftFormDialog } from "@/components/manager/schedule/shift-form-dialog";
@@ -17,10 +18,11 @@ import {
 } from "@/components/manager/schedule/schedule-filters";
 import { useManager } from "@/components/manager/manager-context";
 import { Button } from "@/components/ui/button";
-import { ConfirmDialog } from "@/components/ui/dialog";
 import { ErrorState, Skeleton } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
-import { getLaborCost, getWeekStatus, listShifts, publishWeek, rolesWithStaff } from "@/lib/api/shifts";
+import {
+    cancelScheduledPublish, getAutoSchedule, getLaborCost, getWeekStatus, listScheduledPublishes, listShifts, rolesWithStaff,
+} from "@/lib/api/shifts";
 import { useQuery } from "@/lib/hooks/use-query";
 import { useLiveRefresh } from "@/lib/hooks/use-socket";
 import { addDaysToKey, dateKeyIn, formatHours, formatKey, formatMoney, mondayOfKey, todayKey } from "@/lib/format";
@@ -49,6 +51,9 @@ export default function SchedulePage() {
         getLaborCost(locationId!, weekKey)
     );
     const roles = useQuery(locationId ? ["roles", locationId] : null, () => rolesWithStaff(locationId!));
+    const scheduled = useQuery(locationId ? ["scheduled-publish", locationId] : null, () => listScheduledPublishes(locationId!));
+    const auto = useQuery(locationId ? ["auto-schedule", locationId] : null, () => getAutoSchedule(locationId!));
+    const pendingHere = scheduled.data?.find((p) => p.week_start === weekKey) ?? null;
 
     const [view, setView] = useState<View>("week");
     const [filters, setFilters] = useState<ScheduleFilters>(EMPTY_FILTERS);
@@ -63,6 +68,7 @@ export default function SchedulePage() {
     useLiveRefresh(locationId, ["shift:updated", "schedule:published"], () => {
         void shifts.refetch();
         void labor.refetch();
+        void scheduled.refetch();
         if (needsStatus(filters)) void status.refetch();
     });
 
@@ -71,7 +77,8 @@ export default function SchedulePage() {
     const [newDate, setNewDate] = useState<string | null>(null);
     const [selected, setSelected] = useState<Shift | null>(null);
     const [confirmPublish, setConfirmPublish] = useState(false);
-    const [publishing, setPublishing] = useState(false);
+    const [autoOpen, setAutoOpen] = useState(false);
+    const [cancelling, setCancelling] = useState(false);
     const [copilotOpen, setCopilotOpen] = useState(false);
     const [bulkOpen, setBulkOpen] = useState(false);
     const [copyReq, setCopyReq] = useState<CopyRequest | null>(null);
@@ -160,18 +167,17 @@ export default function SchedulePage() {
         setFormOpen(true);
     }
 
-    async function handlePublish() {
-        if (!locationId) return;
-        setPublishing(true);
+    async function cancelPending() {
+        if (!pendingHere) return;
+        setCancelling(true);
         try {
-            const count = await publishWeek(locationId, weekKey);
-            toast.success(`Published ${count} shift${count === 1 ? "" : "s"}`, "Your team has been notified.");
-            setConfirmPublish(false);
-            await shifts.refetch();
+            await cancelScheduledPublish(pendingHere.publish_id);
+            toast.info("Scheduled publish cancelled", "The shifts stay drafts until you publish.");
+            await scheduled.refetch();
         } catch (err) {
-            toast.error("Couldn't publish", err instanceof Error ? err.message : undefined);
+            toast.error("Couldn't cancel", err instanceof Error ? err.message : undefined);
         } finally {
-            setPublishing(false);
+            setCancelling(false);
         }
     }
 
@@ -198,11 +204,36 @@ export default function SchedulePage() {
                     <Button variant="outline" size="lg" onClick={() => openCreate(todayKey(tz) > weekKey ? todayKey(tz) : weekKey)}>
                         <Plus /> Add shift
                     </Button>
+                    <Button variant="outline" size="lg" onClick={() => setAutoOpen(true)} disabled={!locationId}
+                            title="Publish next week automatically">
+                        <Repeat className={auto.data?.enabled ? "text-success" : undefined} />
+                        Auto-schedule{auto.data ? (auto.data.enabled ? ": on" : ": off") : ""}
+                    </Button>
                     <Button size="lg" onClick={() => setConfirmPublish(true)} disabled={draftCount === 0}>
                         <Send /> Publish{draftCount ? ` ${draftCount} draft${draftCount === 1 ? "" : "s"}` : ""}
                     </Button>
                 </div>
             </div>
+
+            {pendingHere && (
+                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3 text-sm">
+                    <Clock className="size-4 text-primary" />
+                    <span className="flex-1">
+                        This week publishes by itself <strong>{pendingHere.publish_at_label}</strong>. Staff are notified then.
+                    </span>
+                    <Button variant="outline" size="sm" onClick={() => setConfirmPublish(true)}>Change</Button>
+                    <Button variant="ghost" size="sm" onClick={cancelPending} disabled={cancelling} className="text-destructive">
+                        {cancelling ? "Cancelling…" : "Cancel"}
+                    </Button>
+                </div>
+            )}
+            {auto.data?.enabled && auto.data.next_run_label && (
+                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                    <Repeat className="size-3.5 text-success" />
+                    Auto-schedule is on: {auto.data.next_run_label} publishes the week of {formatKey(auto.data.next_week_start!, { weekday: undefined, month: "short", day: "numeric", year: undefined })}
+                    {" "}(copied from the week before if it&apos;s empty).
+                </p>
+            )}
 
             <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-card px-5 py-3 text-sm sm:flex sm:flex-wrap sm:gap-8">
                 <Summary label="Shifts" value={labor.data?.total_shifts ?? "—"} />
@@ -403,15 +434,30 @@ export default function SchedulePage() {
                 }}
             />
 
-            <ConfirmDialog
-                open={confirmPublish}
-                onOpenChange={setConfirmPublish}
-                title="Publish this week?"
-                description={`${draftCount} draft shift${draftCount === 1 ? "" : "s"} will go live and everyone at ${location?.name ?? "this location"} will be notified.${openCount ? ` ${openCount} shift${openCount === 1 ? " is" : "s are"} still unassigned.` : ""}`}
-                confirmLabel="Publish"
-                pending={publishing}
-                onConfirm={handlePublish}
-            />
+            {locationId && (
+                <>
+                    <PublishDialog
+                        open={confirmPublish}
+                        onOpenChange={setConfirmPublish}
+                        locationId={locationId}
+                        locationName={location?.name ?? "this location"}
+                        weekKey={weekKey}
+                        weekLabel={weekRange(weekKey)}
+                        draftCount={draftCount}
+                        openCount={openCount}
+                        tz={tz}
+                        pendingLabel={pendingHere?.publish_at_label}
+                        onDone={() => { void shifts.refetch(); void scheduled.refetch(); }}
+                    />
+                    <AutoScheduleDialog
+                        open={autoOpen}
+                        onOpenChange={setAutoOpen}
+                        locationId={locationId}
+                        locationName={location?.name ?? "this location"}
+                        onSaved={(s) => auto.setData(s)}
+                    />
+                </>
+            )}
         </div>
     );
 }
