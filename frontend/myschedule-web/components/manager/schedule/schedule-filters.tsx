@@ -100,15 +100,12 @@ type Props = {
     onChange: (next: ScheduleFilters) => void;
     weekStart: string;
     roles: RoleWithStaff[];
-    locations: { id: number; name: string }[];
-    locationId: number | null;
-    onLocation: (id: number) => void;
     statusLoading?: boolean;
     shown: number;
     total: number;
 };
 
-export function ScheduleFilterPanel({ value: f, onChange, weekStart, roles, locations, locationId, onLocation, statusLoading, shown, total }: Props) {
+export function ScheduleFilterPanel({ value: f, onChange, weekStart, roles, statusLoading, shown, total }: Props) {
     const set = (k: keyof ScheduleFilters, v: string) => onChange({ ...f, [k]: v });
     const seen = new Set<number>();
     const staff = roles
@@ -119,7 +116,7 @@ export function ScheduleFilterPanel({ value: f, onChange, weekStart, roles, loca
     const days = Array.from({ length: 7 }, (_, i) => addDaysToKey(weekStart, i));
     const n = activeCount(f);
 
-    const field = (id: keyof ScheduleFilters | "location", label: string, control: React.ReactNode) => (
+    const field = (id: keyof ScheduleFilters, label: string, control: React.ReactNode) => (
         <label className="flex min-w-0 flex-col gap-1 text-xs font-medium text-muted-foreground" htmlFor={`filter-${id}`}>
             {label}
             {control}
@@ -150,10 +147,6 @@ export function ScheduleFilterPanel({ value: f, onChange, weekStart, roles, loca
                     <Select id="filter-role" value={f.role} onChange={(e) => set("role", e.target.value)}>
                         <option value="">All</option>
                         {roleNames.map((r) => <option key={r} value={r}>{r}</option>)}
-                    </Select>)}
-                {field("location", "Location",
-                    <Select id="filter-location" value={locationId ?? ""} onChange={(e) => onLocation(Number(e.target.value))} disabled={locations.length < 2}>
-                        {locations.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
                     </Select>)}
                 {field("day", "Day",
                     <Select id="filter-day" value={f.day} onChange={(e) => set("day", e.target.value)}>
@@ -190,5 +183,40 @@ export function ScheduleFilterPanel({ value: f, onChange, weekStart, roles, loca
                     </Select>)}
             </div>
         </section>
+    );
+}
+
+const STATUS_LABELS: Record<string, string> = { draft: "Draft", published: "Published", cancelled: "Cancelled" };
+const ASSIGNMENT_LABELS: Record<string, string> = { assigned: "Assigned", open: "Open" };
+
+/** Active filters as small removable chips, so a filtered view is obvious with the panel closed. */
+export function FilterChips({ value: f, onChange, names }: {
+    value: ScheduleFilters;
+    onChange: (next: ScheduleFilters) => void;
+    names: Map<number, string>;
+}) {
+    const chips: { key: keyof ScheduleFilters; label: string }[] = [];
+    if (f.userId) chips.push({ key: "userId", label: names.get(Number(f.userId)) ?? "Employee" });
+    if (f.role) chips.push({ key: "role", label: f.role });
+    if (f.day) chips.push({ key: "day", label: formatKey(f.day, { weekday: "short", month: "short", day: "numeric", year: undefined }) });
+    if (f.status) chips.push({ key: "status", label: STATUS_LABELS[f.status] ?? f.status });
+    if (f.assignment) chips.push({ key: "assignment", label: ASSIGNMENT_LABELS[f.assignment] ?? f.assignment });
+    if (f.time) chips.push({ key: "time", label: TIME_BUCKETS[f.time as keyof typeof TIME_BUCKETS]?.split(" (")[0] ?? f.time });
+    if (f.clock) chips.push({ key: "clock", label: CLOCK_LABELS[f.clock as keyof typeof CLOCK_LABELS] ?? f.clock });
+    if (f.flag) chips.push({ key: "flag", label: FLAG_LABELS[f.flag as ScheduleFlag] ?? f.flag });
+    if (!chips.length) return null;
+    return (
+        <div className="flex flex-wrap items-center gap-1.5" aria-label="Active filters">
+            {chips.map((c) => (
+                <button
+                    key={c.key}
+                    onClick={() => onChange({ ...f, [c.key]: "" })}
+                    className="flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary transition-colors hover:bg-primary/20"
+                    aria-label={`Remove filter ${c.label}`}
+                >
+                    {c.label} <X className="size-3" />
+                </button>
+            ))}
+        </div>
     );
 }

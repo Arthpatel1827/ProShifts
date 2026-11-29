@@ -1,7 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { CalendarDays, Clock, CopyPlus, GanttChart, Plus, Repeat, Rows3, Send, Sparkles, Users } from "lucide-react";
+import { CalendarDays, ChevronDown, Clock, CopyPlus, Filter, GanttChart, Plus, Repeat, Rows3, Send, Sparkles, Users } from "lucide-react";
+import { DropdownMenu } from "@/components/ui/menu";
 import { AutoScheduleDialog, PublishDialog } from "@/components/manager/schedule/publish-dialogs";
 import { WeekNav } from "@/components/manager/schedule/week-nav";
 import { WeekGrid } from "@/components/manager/schedule/week-grid";
@@ -14,7 +15,7 @@ import { StaffGrid } from "@/components/manager/schedule/staff-grid";
 import { DayTimeline } from "@/components/manager/schedule/day-timeline";
 import { useShiftMover } from "@/components/manager/schedule/use-shift-mover";
 import {
-    EMPTY_FILTERS, ScheduleFilterPanel, activeCount, applyFilters, needsStatus, type ScheduleFilters,
+    EMPTY_FILTERS, FilterChips, ScheduleFilterPanel, activeCount, applyFilters, needsStatus, type ScheduleFilters,
 } from "@/components/manager/schedule/schedule-filters";
 import { useManager } from "@/components/manager/manager-context";
 import { Button } from "@/components/ui/button";
@@ -37,7 +38,7 @@ const VIEWS: { id: View; label: string; icon: typeof Rows3; hint: string }[] = [
 ];
 
 export default function SchedulePage() {
-    const { location, locations, setLocationId, timezone: tz } = useManager();
+    const { location, timezone: tz } = useManager();
     const toast = useToast();
     const locationId = location?.id ?? null;
     // Weeks are Monday–Sunday at the *location*, whatever the viewer's computer says.
@@ -78,6 +79,7 @@ export default function SchedulePage() {
     const [selected, setSelected] = useState<Shift | null>(null);
     const [confirmPublish, setConfirmPublish] = useState(false);
     const [autoOpen, setAutoOpen] = useState(false);
+    const [filtersOpen, setFiltersOpen] = useState(false);
     const [cancelling, setCancelling] = useState(false);
     const [copilotOpen, setCopilotOpen] = useState(false);
     const [bulkOpen, setBulkOpen] = useState(false);
@@ -182,68 +184,71 @@ export default function SchedulePage() {
     }
 
     return (
-        <div className="space-y-5">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-                <WeekNav
-                    weekStart={weekKey}
-                    onPrevWeek={() => setWeekPick(addDaysToKey(weekKey, -7))}
-                    onNextWeek={() => setWeekPick(addDaysToKey(weekKey, 7))}
-                    onToday={() => setWeekPick(null)}
-                />
+        <div className="space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1">
+                    <WeekNav
+                        weekStart={weekKey}
+                        onPrevWeek={() => setWeekPick(addDaysToKey(weekKey, -7))}
+                        onNextWeek={() => setWeekPick(addDaysToKey(weekKey, 7))}
+                        onToday={() => setWeekPick(null)}
+                    />
+                    <p className="pl-1 text-sm text-muted-foreground tabular-nums" aria-label="Week summary">
+                        {labor.data ? (
+                            <>
+                                {labor.data.total_shifts} shift{labor.data.total_shifts === 1 ? "" : "s"}
+                                {" · "}{formatHours(labor.data.total_hours)}
+                                {" · "}{formatMoney(labor.data.total_cost)} est.
+                                {" · "}
+                                <span className={openCount > 0 ? "font-medium text-destructive" : undefined}>
+                                    {openCount} unassigned
+                                </span>
+                            </>
+                        ) : "\u00a0"}
+                    </p>
+                </div>
 
-                <div className="flex flex-wrap items-center gap-2">
-                    <Button variant="outline" size="lg" onClick={openCopyLastWeek} disabled={loadingLastWeek || !locationId}>
-                        <CopyPlus /> Copy last week
-                    </Button>
-                    <Button variant="outline" size="lg" onClick={() => setBulkOpen(true)} disabled={!locationId}>
-                        <Users /> Bulk add
-                    </Button>
-                    <Button variant="outline" size="lg" onClick={() => setCopilotOpen(true)} className="border-primary/30 text-primary hover:bg-primary/5 hover:text-primary">
-                        <Sparkles /> AI Schedule Copilot
-                    </Button>
+                <div className="flex flex-col items-end gap-1">
+                <div className="flex flex-wrap items-center justify-end gap-2">
                     <Button variant="outline" size="lg" onClick={() => openCreate(todayKey(tz) > weekKey ? todayKey(tz) : weekKey)}>
                         <Plus /> Add shift
                     </Button>
-                    <Button variant="outline" size="lg" onClick={() => setAutoOpen(true)} disabled={!locationId}
-                            title="Publish next week automatically">
-                        <Repeat className={auto.data?.enabled ? "text-success" : undefined} />
-                        Auto-schedule{auto.data ? (auto.data.enabled ? ": on" : ": off") : ""}
-                    </Button>
+                    <DropdownMenu
+                        label="More schedule actions"
+                        trigger={
+                            <Button variant="outline" size="lg" disabled={!locationId}>
+                                More <ChevronDown />
+                            </Button>
+                        }
+                        items={[
+                            { label: loadingLastWeek ? "Loading last week…" : "Copy last week", icon: CopyPlus, hint: "Copy last week's shifts into this one", onSelect: openCopyLastWeek, disabled: loadingLastWeek },
+                            { label: "Bulk add", icon: Users, hint: "Several people, several days at once", onSelect: () => setBulkOpen(true) },
+                            { label: "AI Schedule Copilot", icon: Sparkles, hint: "Suggest shifts for this week", onSelect: () => setCopilotOpen(true) },
+                            { label: "Auto-schedule settings", icon: Repeat, hint: auto.data?.enabled ? `On · ${auto.data.weekday_name}s ${auto.data.next_run_label?.split(", ").pop() ?? ""}` : "Off · publish next week automatically", onSelect: () => setAutoOpen(true), separatorBefore: true },
+                        ]}
+                    />
                     <Button size="lg" onClick={() => setConfirmPublish(true)} disabled={draftCount === 0}>
                         <Send /> Publish{draftCount ? ` ${draftCount} draft${draftCount === 1 ? "" : "s"}` : ""}
                     </Button>
                 </div>
-            </div>
-
-            {pendingHere && (
-                <div className="flex flex-wrap items-center gap-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-3 text-sm">
-                    <Clock className="size-4 text-primary" />
-                    <span className="flex-1">
-                        This week publishes by itself <strong>{pendingHere.publish_at_label}</strong>. Staff are notified then.
-                    </span>
-                    <Button variant="outline" size="sm" onClick={() => setConfirmPublish(true)}>Change</Button>
-                    <Button variant="ghost" size="sm" onClick={cancelPending} disabled={cancelling} className="text-destructive">
-                        {cancelling ? "Cancelling…" : "Cancel"}
-                    </Button>
+                        {pendingHere ? (
+                            <p className="flex items-center gap-1 text-xs text-muted-foreground">
+                                <Clock className="size-3.5 text-primary" />
+                                <button onClick={() => setConfirmPublish(true)} className="hover:text-foreground hover:underline">
+                                    Publishes {pendingHere.publish_at_label}
+                                </button>
+                                <span aria-hidden>·</span>
+                                <button onClick={cancelPending} disabled={cancelling} className="text-destructive hover:underline">
+                                    {cancelling ? "Cancelling…" : "Cancel"}
+                                </button>
+                            </p>
+                        ) : auto.data?.enabled && auto.data.next_run_label ? (
+                            <button onClick={() => setAutoOpen(true)} className="flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
+                                    title={`Publishes the week of ${formatKey(auto.data.next_week_start!, { weekday: undefined, month: "short", day: "numeric", year: undefined })} by itself`}>
+                                <Repeat className="size-3.5 text-success" /> Auto-schedule on · {auto.data.next_run_label}
+                            </button>
+                        ) : null}
                 </div>
-            )}
-            {auto.data?.enabled && auto.data.next_run_label && (
-                <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Repeat className="size-3.5 text-success" />
-                    Auto-schedule is on: {auto.data.next_run_label} publishes the week of {formatKey(auto.data.next_week_start!, { weekday: undefined, month: "short", day: "numeric", year: undefined })}
-                    {" "}(copied from the week before if it&apos;s empty).
-                </p>
-            )}
-
-            <div className="grid grid-cols-2 gap-3 rounded-xl border border-border bg-card px-5 py-3 text-sm sm:flex sm:flex-wrap sm:gap-8">
-                <Summary label="Shifts" value={labor.data?.total_shifts ?? "—"} />
-                <Summary label="Scheduled hours" value={labor.data ? formatHours(labor.data.total_hours) : "—"} />
-                <Summary label="Est. labor cost" value={labor.data ? formatMoney(labor.data.total_cost) : "—"} />
-                <Summary
-                    label="Unassigned"
-                    value={shifts.data ? openCount : "—"}
-                    tone={openCount > 0 ? "danger" : undefined}
-                />
             </div>
 
             {shifts.error && <ErrorState message={shifts.error.message} onRetry={shifts.refetch} />}
@@ -251,62 +256,74 @@ export default function SchedulePage() {
                 <ErrorState message={`Couldn't load staff: ${roles.error.message}`} onRetry={roles.refetch} />
             )}
 
-            {locationId && (
-                <ScheduleFilterPanel
-                    value={filters}
-                    onChange={setFilters}
-                    weekStart={weekKey}
-                    roles={roles.data ?? []}
-                    locations={locations}
-                    locationId={locationId}
-                    onLocation={setLocationId}
-                    statusLoading={status.loading}
-                    shown={filtered.length}
-                    total={list.length}
-                />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-3">
+                    <div role="tablist" aria-label="Schedule view" className="inline-flex rounded-lg border border-border bg-card p-0.5">
+                        {VIEWS.map((v) => {
+                            const Icon = v.icon;
+                            return (
+                                <button
+                                    key={v.id}
+                                    role="tab"
+                                    aria-selected={view === v.id}
+                                    onClick={() => setView(v.id)}
+                                    title={v.hint}
+                                    className={cn(
+                                        "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
+                                        view === v.id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
+                                    )}
+                                >
+                                    <Icon className="size-4" /> {v.label}
+                                </button>
+                            );
+                        })}
+                    </div>
+                    <p className="hidden text-xs text-muted-foreground xl:block">{VIEWS.find((v) => v.id === view)?.hint}</p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                    <FilterChips value={filters} onChange={setFilters} names={names} />
+                    {activeCount(filters) > 0 && (
+                        <span className="text-xs text-muted-foreground tabular-nums">{filtered.length} of {list.length}</span>
+                    )}
+                    <Button variant={filtersOpen ? "secondary" : "outline"} onClick={() => setFiltersOpen((o) => !o)}
+                            aria-expanded={filtersOpen} aria-controls="schedule-filters">
+                        <Filter /> Filters{activeCount(filters) ? ` · ${activeCount(filters)}` : ""}
+                    </Button>
+                </div>
+            </div>
+
+            {filtersOpen && locationId && (
+                <div id="schedule-filters">
+                    <ScheduleFilterPanel
+                        value={filters}
+                        onChange={setFilters}
+                        weekStart={weekKey}
+                        roles={roles.data ?? []}
+                        statusLoading={status.loading}
+                        shown={filtered.length}
+                        total={list.length}
+                    />
+                </div>
             )}
             {status.error && <ErrorState message={`Couldn't load clock-in data: ${status.error.message}`} onRetry={status.refetch} />}
 
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <div role="tablist" aria-label="Schedule view" className="inline-flex rounded-lg border border-border bg-card p-0.5">
-                    {VIEWS.map((v) => {
-                        const Icon = v.icon;
-                        return (
-                            <button
-                                key={v.id}
-                                role="tab"
-                                aria-selected={view === v.id}
-                                onClick={() => setView(v.id)}
-                                className={cn(
-                                    "flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors",
-                                    view === v.id ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"
-                                )}
-                            >
-                                <Icon className="size-4" /> {v.label}
-                            </button>
-                        );
-                    })}
+            {view === "day" && !filters.day && (
+                <div className="flex flex-wrap gap-1" role="group" aria-label="Day">
+                    {Array.from({ length: 7 }, (_, i) => addDaysToKey(weekKey, i)).map((d) => (
+                        <button
+                            key={d}
+                            onClick={() => setTimelineDay(d)}
+                            aria-pressed={d === dayForTimeline}
+                            className={cn(
+                                "rounded-md border px-2 py-1 text-xs",
+                                d === dayForTimeline ? "border-primary bg-primary/10 font-semibold text-primary" : "border-border text-muted-foreground hover:text-foreground"
+                            )}
+                        >
+                            {formatKey(d, { weekday: "short", month: undefined, day: undefined })} {Number(d.slice(8, 10))}
+                        </button>
+                    ))}
                 </div>
-                {view === "day" && !filters.day ? (
-                    <div className="flex flex-wrap gap-1" role="group" aria-label="Day">
-                        {Array.from({ length: 7 }, (_, i) => addDaysToKey(weekKey, i)).map((d) => (
-                            <button
-                                key={d}
-                                onClick={() => setTimelineDay(d)}
-                                aria-pressed={d === dayForTimeline}
-                                className={cn(
-                                    "rounded-md border px-2 py-1 text-xs",
-                                    d === dayForTimeline ? "border-primary bg-primary/10 font-semibold text-primary" : "border-border text-muted-foreground hover:text-foreground"
-                                )}
-                            >
-                                {formatKey(d, { weekday: "short", month: undefined, day: undefined })} {Number(d.slice(8, 10))}
-                            </button>
-                        ))}
-                    </div>
-                ) : (
-                    <p className="text-xs text-muted-foreground">{VIEWS.find((v) => v.id === view)?.hint} · changes are checked before they&apos;re saved</p>
-                )}
-            </div>
+            )}
 
             {shifts.loading ? (
                 <div className="grid grid-cols-7 gap-3">
@@ -458,17 +475,6 @@ export default function SchedulePage() {
                     />
                 </>
             )}
-        </div>
-    );
-}
-
-function Summary({ label, value, tone }: { label: string; value: React.ReactNode; tone?: "danger" }) {
-    return (
-        <div>
-            <p className="text-xs text-muted-foreground">{label}</p>
-            <p className={`font-semibold tabular-nums ${tone === "danger" ? "text-destructive" : "text-foreground"}`}>
-                {value}
-            </p>
         </div>
     );
 }

@@ -1,12 +1,10 @@
 "use client";
 
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import { useState } from "react";
-import { Globe, LogOut, Menu, MapPin, Sparkles } from "lucide-react";
+import { Globe, Menu, MapPin, Sparkles } from "lucide-react";
 import { LocationTimezoneDialog } from "./location-timezone";
 import { AssistantDialog } from "./ai/assistant-dialog";
-import { logout } from "@/lib/api/auth";
-import { Avatar } from "@/components/ui/primitives";
 import { useManager } from "./manager-context";
 
 const PAGE_TITLES: Record<string, string> = {
@@ -22,18 +20,12 @@ const PAGE_TITLES: Record<string, string> = {
 
 export function TopBar({ onMenu }: { onMenu: () => void }) {
     const pathname = usePathname();
-    const router = useRouter();
-    const { user, locations, location, setLocationId, timezone, canApprove } = useManager();
+    const { locations, location, setLocationId, timezone, canApprove } = useManager();
     const [tzOpen, setTzOpen] = useState(false);
     const [aiOpen, setAiOpen] = useState(false);
 
     const title = Object.entries(PAGE_TITLES).find(([path]) => pathname.startsWith(path))?.[1] ?? "";
-    const name = user?.display_name || user?.username || "";
 
-    async function handleLogout() {
-        await logout();
-        router.push("/login");
-    }
 
     return (
         <header className="flex h-16 shrink-0 items-center justify-between gap-3 border-b border-border bg-card px-4 sm:px-6">
@@ -94,23 +86,6 @@ export function TopBar({ onMenu }: { onMenu: () => void }) {
                     </button>
                 )}
 
-                {name && (
-                    <div className="hidden items-center gap-2 md:flex">
-                        <Avatar name={name} />
-                        <div className="leading-tight">
-                            <p className="text-sm font-medium text-foreground">{name}</p>
-                            <p className="text-xs capitalize text-muted-foreground">{user?.role}</p>
-                        </div>
-                    </div>
-                )}
-
-                <button
-                    onClick={handleLogout}
-                    className="flex items-center gap-2 rounded-md px-3 py-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground"
-                >
-                    <LogOut className="h-4 w-4" />
-                    <span className="hidden sm:inline">Sign out</span>
-                </button>
             </div>
             <LocationTimezoneDialog open={tzOpen} onOpenChange={setTzOpen} />
             <AssistantDialog open={aiOpen} onOpenChange={setAiOpen} />
