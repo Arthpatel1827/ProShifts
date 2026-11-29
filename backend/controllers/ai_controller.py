@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from ai import assistant, insights, schedule_copilot
 from ai.client import AIError
-from ai.config import get_settings
+from ai.config import PROVIDER_LABELS, get_settings
 from ai.schemas import ApplyRequest, GenerateRequest
 from ai.tools import AIContext, ToolError
 from models import Location
@@ -64,7 +64,7 @@ class AIController:
         if err:
             return err
         s = get_settings()
-        return jsonify({"configured": s.configured, "provider": "NVIDIA Nemotron", "model": s.model,
+        return jsonify({"configured": s.configured, "provider": PROVIDER_LABELS.get(s.provider, s.provider), "model": s.model,
                         "plan": _plan_of(ctx.location)}), 200
 
     # ── Workforce assistant ───────────────────────────────────────────────────
@@ -149,7 +149,7 @@ class AIController:
         if err:
             return err
         if not get_settings().configured:
-            return jsonify({"error": "AI isn't configured on this server (NVIDIA_API_KEY is not set).",
+            return jsonify({"error": "AI isn't configured on this server (set AI_PROVIDER and AI_API_KEY).",
                             "code": "AI_NOT_CONFIGURED", "fallback": MANUAL_FALLBACK}), 503
         from workers.tasks import run_staffing_prediction_task
         task = run_staffing_prediction_task.delay(location_id=ctx.location_id, target_week=target_week,

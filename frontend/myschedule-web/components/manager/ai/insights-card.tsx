@@ -154,7 +154,7 @@ function InsightsDialog({
                             </Button>
                         </div>
                         {!ai ? (
-                            <p className="mt-2 text-xs text-muted-foreground">Nemotron reviews the facts above and suggests changes. Nothing is changed automatically.</p>
+                            <p className="mt-2 text-xs text-muted-foreground">The AI reviews the facts above and suggests changes. Nothing is changed automatically.</p>
                         ) : ai.status === "error" ? (
                             <p className="mt-2 text-sm text-muted-foreground">
                                 {ai.code === "AI_NOT_CONFIGURED" ? "AI isn't set up on this server yet." : ai.error} The facts above are still accurate.

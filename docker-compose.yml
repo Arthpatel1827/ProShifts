@@ -25,6 +25,10 @@ x-backend: &backend
     CORS_ORIGINS: ${WEB_ORIGIN:?Set WEB_ORIGIN in .env, e.g. https://app.example.com}
     TRUSTED_PROXY_COUNT: "1"
     # Optional: without these the AI features / clock-in PINs answer 503 and the rest works.
+    # AI assistant: AI_PROVIDER = gemini | groq | nvidia, and that provider's free key.
+    AI_PROVIDER: ${AI_PROVIDER:-nvidia}
+    AI_API_KEY: ${AI_API_KEY:-}
+    AI_MODEL: ${AI_MODEL:-}
     NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
     NVIDIA_BASE_URL: ${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}
     NVIDIA_NEMOTRON_MODEL: ${NVIDIA_NEMOTRON_MODEL:-nvidia/nemotron-3-super-120b-a12b}
@@ -94,7 +98,9 @@ services:
   # Runs the AI schedule generation and staffing prediction jobs.
   worker:
     <<: *backend
-    command: ["celery", "-A", "workers.celery_app:celery", "worker", "--loglevel=info", "--concurrency=2"]
+    # -B also runs the every-minute timer for "publish later" and auto-schedule.
+    command: ["celery", "-A", "workers.celery_app:celery", "worker", "-B", "-s", "/tmp/celerybeat-schedule",
+              "--loglevel=info", "--concurrency=2"]
     depends_on:
       migrate:
         condition: service_completed_successfully

@@ -30,3 +30,11 @@ def run_staffing_prediction_task(self, location_id, target_week, manager_user_id
         data={"prediction": prediction},
     )
     return prediction
+
+
+@celery.task(name="workers.tasks.run_scheduled_publishing")
+def run_scheduled_publishing():
+    """Every minute (beat): publish weeks whose "publish later" time came, and run
+    auto-schedule for locations that turned it on. Safe to run on several workers."""
+    from services.auto_publish_service import AutoPublishService
+    return AutoPublishService().run_due()

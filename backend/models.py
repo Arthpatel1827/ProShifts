@@ -381,6 +381,50 @@ class KioskSetupCode(db.Model):
     used_at     = db.Column(DateTime, nullable=True)
 
 
+class AutoSchedule(db.Model):
+    """A location's "auto-schedule": every week at weekday/publish_time (store time), next
+    week's schedule is published on its own: a copy of this week with the same people, or,
+    when next week already has shifts, those shifts as they are. Off unless turned on."""
+    __tablename__ = "auto_schedule"
+
+    location_id   = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), primary_key=True)
+    enabled       = db.Column(Boolean, nullable=False, default=False)
+    weekday       = db.Column(Integer, nullable=False, default=3)        # 0 = Monday … 6 = Sunday
+    publish_time  = db.Column(db.String(5), nullable=False, default="17:00")  # HH:MM, store time
+    # Runs only count from here, so turning it on (or moving the time) never fires for a
+    # moment that has already passed.
+    active_since  = db.Column(DateTime(timezone=True), nullable=True)
+    last_run_week = db.Column(db.Date, nullable=True)                    # Monday of the week it last published
+    updated_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    updated_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    location = db.relationship("Location")
+
+
+class ScheduledPublish(db.Model):
+    """One week's schedule set to publish by itself at publish_at. source "manual" is a
+    manager's "publish later"; "auto" is a record of an auto-schedule run."""
+    __tablename__ = "scheduled_publish"
+
+    publish_id  = db.Column(BigInteger, primary_key=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False, index=True)
+    week_start  = db.Column(db.Date, nullable=False)
+    publish_at  = db.Column(DateTime(timezone=True), nullable=False, index=True)
+    source      = db.Column(Text, nullable=False, default="manual")
+    status      = db.Column(Text, nullable=False, default="pending")
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = db.Column(DateTime(timezone=True), nullable=True)
+    result      = db.Column(db.JSON, nullable=True)   # what happened: counts, who was left off, or why it failed
+
+    __table_args__ = (
+        CheckConstraint("source IN ('manual','auto')", name="ck_scheduled_publish_source"),
+        CheckConstraint("status IN ('pending','done','failed','cancelled')", name="ck_scheduled_publish_status"),
+        db.Index("uq_scheduled_publish_pending_week", "location_id", "week_start", unique=True,
+                 postgresql_where=db.text("status = 'pending'")),
+    )
+
+
 # ── 14. OnboardingInvite ──────────────────────────────────────────────────────
 class OnboardingInvite(db.Model):
     __tablename__ = "onboarding_invite"

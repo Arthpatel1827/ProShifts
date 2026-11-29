@@ -54,8 +54,15 @@ Open the verification link in a browser on any device that can reach the API add
 Anyone who can read the API log can see those codes, so turn email on before real use. After
 editing `.env`, apply it with `docker compose up -d`.
 
-**AI assistant.** Put your NVIDIA key in `.env` as `NVIDIA_API_KEY=` (key from
-[build.nvidia.com](https://build.nvidia.com)) and run `docker compose up -d`. Without it the AI
+**AI assistant (free).** Get a free key from one provider and put two lines in `.env`:
+
+| Provider | Key from | `.env` |
+|---|---|---|
+| Google Gemini | [aistudio.google.com/apikey](https://aistudio.google.com/apikey) | `AI_PROVIDER=gemini` + `AI_API_KEY=...` |
+| Groq | [console.groq.com/keys](https://console.groq.com/keys) | `AI_PROVIDER=groq` + `AI_API_KEY=...` |
+| NVIDIA | [build.nvidia.com](https://build.nvidia.com) | `NVIDIA_API_KEY=...` (as before) |
+
+Then run `docker compose up -d`. `AI_MODEL=` picks a different model from the provider's list. Without it the AI
 screens say "AI isn't configured on this server". AI answers can take 10–60 s.
 
 **Starting over with demo data (development only).** `backend/scripts/dev_data.py` erases the

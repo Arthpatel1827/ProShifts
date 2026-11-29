@@ -51,7 +51,13 @@ class Config:
     # Number of reverse proxies in front of Flask that set X-Forwarded-For (0 = trust none).
     TRUSTED_PROXY_COUNT = int(os.getenv("TRUSTED_PROXY_COUNT", "0"))
 
-    # NVIDIA Nemotron (OpenAI-compatible API). Server-side only — never sent to clients.
+    # AI assistant: any OpenAI-compatible service with tool calling (see ai/config.py).
+    # Server-side only — never sent to clients.
+    AI_PROVIDER = os.getenv("AI_PROVIDER", "nvidia")
+    AI_API_KEY = os.getenv("AI_API_KEY")
+    AI_MODEL = os.getenv("AI_MODEL")
+    AI_BASE_URL = os.getenv("AI_BASE_URL")
+    # Older names, still read when AI_PROVIDER is nvidia:
     NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY")
     NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
     NVIDIA_NEMOTRON_MODEL = os.getenv("NVIDIA_NEMOTRON_MODEL", "nvidia/nemotron-3-super-120b-a12b")

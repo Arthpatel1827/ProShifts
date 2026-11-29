@@ -2,6 +2,7 @@
 from flask import Blueprint
 from flask_jwt_extended import jwt_required
 from controllers.shift_controller import ShiftController
+from controllers.auto_publish_controller import AutoPublishController
 
 router = Blueprint("shifts", __name__, url_prefix="/shifts")
 ctrl   = ShiftController()
@@ -80,3 +81,36 @@ def unassign_user(shift_id):
 @jwt_required()
 def publish_week():
     return ctrl.publish_week()
+
+# ── Publish later / auto-schedule ────────────────────────────────────────────
+auto = AutoPublishController()
+
+
+@router.get("/auto-schedule")
+@jwt_required()
+def get_auto_schedule():
+    return auto.get_settings()
+
+
+@router.put("/auto-schedule")
+@jwt_required()
+def update_auto_schedule():
+    return auto.update_settings()
+
+
+@router.get("/scheduled-publish")
+@jwt_required()
+def list_scheduled_publish():
+    return auto.list_scheduled()
+
+
+@router.post("/scheduled-publish")
+@jwt_required()
+def schedule_publish():
+    return auto.schedule()
+
+
+@router.delete("/scheduled-publish/<int:publish_id>")
+@jwt_required()
+def cancel_scheduled_publish(publish_id):
+    return auto.cancel(publish_id)

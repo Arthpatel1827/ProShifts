@@ -34,7 +34,7 @@ class AIError(Exception):
 
 class AINotConfigured(AIError):
     code, status = "AI_NOT_CONFIGURED", 503
-    message = "AI isn't configured on this server (NVIDIA_API_KEY is not set)."
+    message = "AI isn't configured on this server (set AI_PROVIDER and AI_API_KEY)."
 
 
 class AIUnavailable(AIError):
@@ -94,11 +94,15 @@ class NemotronClient:
             "model": s.model,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": temperature,
-            "top_p": 0.95,
-            # Nemotron 3 reasons by default; answers here should be direct and fast.
-            "chat_template_kwargs": {"enable_thinking": s.reasoning},
         }
+        if s.provider != "gemini":
+            # Newer Gemini models no longer take sampling parameters.
+            payload["temperature"] = temperature
+            payload["top_p"] = 0.95
+        if s.provider == "nvidia":
+            # Nemotron 3 reasons by default; answers here should be direct and fast.
+            # (NVIDIA-only field: other providers reject unknown fields.)
+            payload["chat_template_kwargs"] = {"enable_thinking": s.reasoning}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice or "auto"
@@ -124,7 +128,7 @@ class NemotronClient:
             raise AIRateLimited()
         if resp.status_code in (401, 403):
             self._log(feature, started, "auth_rejected", resp.status_code)
-            raise AIUnavailable("The NVIDIA API rejected the configured key.")
+            raise AIUnavailable(f"The AI service ({s.provider}) rejected the configured key.")
         if resp.status_code >= 500:
             self._log(feature, started, "upstream_error", resp.status_code)
             raise AIUnavailable()

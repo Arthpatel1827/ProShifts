@@ -528,3 +528,53 @@ def test_swap_recommendations_scoped_to_location(app, client, world):
     res = client.post("/ai/swap-recommendations", json={"swap_id": swap_id, "location_id": world.loc_a},
                       headers=world.headers(world.manager_a))
     assert res.status_code == 404
+
+
+# ── Free providers (AI_PROVIDER) ──────────────────────────────────────────────
+
+@pytest.fixture
+def provider(app):
+    def use(name, key="test-key-not-real", model=None):
+        app.config.update(AI_PROVIDER=name, AI_API_KEY=key, AI_MODEL=model, AI_BASE_URL=None)
+    yield use
+    app.config.update(AI_PROVIDER="nvidia", AI_API_KEY=None, AI_MODEL=None, AI_BASE_URL=None)
+
+
+@pytest.mark.parametrize("name,url,model,label", [
+    ("groq", "https://api.groq.com/openai/v1/chat/completions", "openai/gpt-oss-120b", "Groq"),
+    ("gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+     "gemini-flash-lite-latest", "Google Gemini"),
+])
+def test_free_provider_presets(client, world, nvidia, provider, name, url, model, label):
+    provider(name)
+    fake = nvidia(answer("Hi."))
+    res = client.post("/ai/assistant", json={"location_id": world.loc_a, "message": "hi"},
+                      headers=world.headers(world.manager_a))
+    assert res.status_code == 200, res.get_json()
+    req = fake.requests[0]
+    assert req["url"] == url and req["json"]["model"] == model
+    assert req["headers"]["Authorization"] == "Bearer test-key-not-real"
+    assert "chat_template_kwargs" not in req["json"]  # NVIDIA-only extension
+    assert ("temperature" in req["json"]) == (name != "gemini")
+    status = client.get(f"/ai/status?location_id={world.loc_a}", headers=world.headers(world.manager_a)).get_json()
+    assert status["configured"] is True and status["provider"] == label and status["model"] == model
+
+
+def test_ai_model_overrides_preset(client, world, nvidia, provider):
+    provider("groq", model="qwen/qwen3-32b")
+    fake = nvidia(answer("Hi."))
+    client.post("/ai/assistant", json={"location_id": world.loc_a, "message": "hi"},
+                headers=world.headers(world.manager_a))
+    assert fake.requests[0]["json"]["model"] == "qwen/qwen3-32b"
+
+
+def test_non_nvidia_provider_ignores_nvidia_key(client, world, nvidia, provider, app):
+    provider("groq", key=None)
+    app.config.update(NVIDIA_API_KEY="nvapi-should-not-be-sent")
+    try:
+        fake = nvidia()
+        res = client.post("/ai/assistant", json={"location_id": world.loc_a, "message": "hi"},
+                          headers=world.headers(world.manager_a))
+        assert res.status_code == 503 and fake.requests == []
+    finally:
+        app.config.update(NVIDIA_API_KEY=None)

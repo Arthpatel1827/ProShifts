@@ -807,6 +807,15 @@ class ShiftService:
         day = tzu.parse_date(week_start)
         if not day:
             raise ValueError("week_start must be YYYY-MM-DD")
+        count = self.publish_drafts(location_id=location_id, day=day)
+        if not count:
+            raise ValueError("No draft shifts found for this week")
+        return count
+
+    def publish_drafts(self, *, location_id, day):
+        """Publishes the week's drafts and tells the staff; 0 when there are none. No
+        permission check: publish_week (a manager) and the scheduled publisher call it."""
+        week_start = day.isoformat()
         ws, we = self._local_week(location_id, day)
         drafts = Shift.query.filter(
             Shift.location_id == location_id,
@@ -815,7 +824,7 @@ class ShiftService:
             Shift.start_time < we,
         ).all()
         if not drafts:
-            raise ValueError("No draft shifts found for this week")
+            return 0
         now = datetime.utcnow()
         for shift in drafts:
             shift.status       = "published"
