@@ -196,13 +196,10 @@ export default function SchedulePage() {
                     <p className="pl-1 text-sm text-muted-foreground tabular-nums" aria-label="Week summary">
                         {labor.data ? (
                             <>
-                                {labor.data.total_shifts} shift{labor.data.total_shifts === 1 ? "" : "s"}
-                                {" · "}{formatHours(labor.data.total_hours)}
-                                {" · "}{formatMoney(labor.data.total_cost)} est.
-                                {" · "}
-                                <span className={openCount > 0 ? "font-medium text-destructive" : undefined}>
-                                    {openCount} unassigned
-                                </span>
+                                <Stat value={labor.data.total_shifts} label={labor.data.total_shifts === 1 ? "shift" : "shifts"} />
+                                {" · "}<Stat value={formatHours(labor.data.total_hours)} label="scheduled" />
+                                {" · "}<Stat value={formatMoney(labor.data.total_cost)} label="est. labor cost" />
+                                {" · "}<Stat value={openCount} label="unassigned" danger={openCount > 0} />
                             </>
                         ) : "\u00a0"}
                     </p>
@@ -476,5 +473,14 @@ export default function SchedulePage() {
                 </>
             )}
         </div>
+    );
+}
+
+/** A number in the week summary line, with its label in plain words. */
+function Stat({ value, label, danger }: { value: React.ReactNode; label: string; danger?: boolean }) {
+    return (
+        <span className={danger ? "text-destructive" : undefined}>
+            <span className={cn("font-semibold", danger ? "text-destructive" : "text-foreground")}>{value}</span> {label}
+        </span>
     );
 }
