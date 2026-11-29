@@ -193,16 +193,16 @@ export default function SchedulePage() {
                         onNextWeek={() => setWeekPick(addDaysToKey(weekKey, 7))}
                         onToday={() => setWeekPick(null)}
                     />
-                    <p className="pl-1 text-sm text-muted-foreground tabular-nums" aria-label="Week summary">
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-sm text-muted-foreground tabular-nums" aria-label="Week summary">
                         {labor.data ? (
                             <>
                                 <Stat value={labor.data.total_shifts} label={labor.data.total_shifts === 1 ? "shift" : "shifts"} />
-                                {" · "}<Stat value={formatHours(labor.data.total_hours)} label="scheduled" />
-                                {" · "}<Stat value={formatMoney(labor.data.total_cost)} label="est. labor cost" />
-                                {" · "}<Stat value={openCount} label="unassigned" danger={openCount > 0} />
+                                <Stat value={formatHours(labor.data.total_hours)} label="scheduled" />
+                                <Stat value={formatMoney(labor.data.total_cost)} label="est. labor cost" />
+                                <Stat value={openCount} label="unassigned" danger={openCount > 0} />
                             </>
-                        ) : "\u00a0"}
-                    </p>
+                        ) : <span className="h-7" />}
+                    </div>
                 </div>
 
                 <div className="flex flex-col items-end gap-1">
@@ -479,8 +479,12 @@ export default function SchedulePage() {
 /** A number in the week summary line, with its label in plain words. */
 function Stat({ value, label, danger }: { value: React.ReactNode; label: string; danger?: boolean }) {
     return (
-        <span className={danger ? "text-destructive" : undefined}>
-            <span className={cn("font-semibold", danger ? "text-destructive" : "text-foreground")}>{value}</span> {label}
+        <span className={cn(
+            "inline-flex items-baseline gap-1.5 rounded-lg border px-3 py-1",
+            danger ? "border-destructive/30 bg-destructive/5 text-destructive" : "border-border bg-card"
+        )}>
+            <span className={cn("font-semibold", danger ? "text-destructive" : "text-foreground")}>{value}</span>
+            <span className="text-xs">{label}</span>
         </span>
     );
 }
