@@ -390,6 +390,9 @@ class LaborPolicy(db.Model):
     auto_punch_out_minutes  = db.Column(Integer, nullable=True)                 # after scheduled end; NULL = off
     rounding_minutes        = db.Column(Integer, nullable=False, default=0, server_default="0")  # 0 = off
     break_reminder_minutes  = db.Column(Integer, nullable=False, default=30, server_default="30")
+    # ── Pay periods ──
+    pay_frequency         = db.Column(Text, nullable=False, default="biweekly", server_default="biweekly")  # weekly | biweekly
+    pay_period_anchor     = db.Column(Date, nullable=True)   # the first day of any one period; NULL = default
     updated_by            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
     updated_at            = db.Column(DateTime, nullable=False, default=datetime.utcnow)
 
@@ -438,6 +441,41 @@ class AttendanceException(db.Model):
     __table_args__ = (
         CheckConstraint("status IN ('open','acknowledged','resolved','dismissed')", name="ck_attendance_exception_status"),
     )
+
+
+class PayPeriod(db.Model):
+    """One store's pay period: open while timesheets are reviewed, closed once approved (time in
+    it can then no longer be corrected), reopened only by an owner with a reason."""
+    __tablename__ = "pay_period"
+
+    period_id   = db.Column(BigInteger, primary_key=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False, index=True)
+    start_date  = db.Column(Date, nullable=False)       # store-local, inclusive
+    end_date    = db.Column(Date, nullable=False)       # store-local, inclusive
+    status      = db.Column(Text, nullable=False, default="open")   # open | closed
+    closed_by   = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    closed_at   = db.Column(DateTime, nullable=True)
+    history     = db.Column(db.JSON, nullable=True)     # closes, reopens (who, when, why), reminders sent
+
+    __table_args__ = (
+        UniqueConstraint("location_id", "start_date", name="uq_pay_period_location_start"),
+        CheckConstraint("status IN ('open','closed')", name="ck_pay_period_status"),
+    )
+
+
+class TimesheetApproval(db.Model):
+    """A manager's approval of one employee's timesheet for one pay period, with the numbers
+    frozen at that moment (snapshot), so the export always matches what was approved."""
+    __tablename__ = "timesheet_approval"
+
+    approval_id = db.Column(BigInteger, primary_key=True)
+    period_id   = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id     = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    approved_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    approved_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    snapshot    = db.Column(db.JSON, nullable=False)
+
+    __table_args__ = (UniqueConstraint("period_id", "user_id", name="uq_timesheet_approval_period_user"),)
 
 
 class KioskDevice(db.Model):

@@ -549,6 +549,10 @@ class TimeEntryService:
             raise PermissionError("Only an owner or manager at this employee's location can correct their time")
         if not for_read and entry.user_id == manager_user_id and mgr.role.name.lower() not in OWNER_ROLES:
             raise PermissionError("You can't correct your own time entries; ask an owner")
+        if not for_read:
+            from services.pay_period_service import PayPeriodService
+            if PayPeriodService.is_locked(entry):
+                raise ValueError("This time is in a closed pay period. An owner must reopen the period first.")
         return entry, tzu.location_tz_by_id(mgr.location_id)
 
     @staticmethod

@@ -110,6 +110,9 @@ class ComplianceService:
         from services.attendance_service import validate_policy_fields
         for key, value in validate_policy_fields(data).items():
             setattr(row, key, value)
+        from services.pay_period_service import PayPeriodService
+        for key, value in PayPeriodService.validate_settings(data).items():
+            setattr(row, key, value)
         row.jurisdiction = row.jurisdiction or "CA-ON"
         row.week_start_day = 0 if row.week_start_day is None else row.week_start_day
         row.workplace_type = row.workplace_type or "other"
@@ -140,7 +143,9 @@ class ComplianceService:
         return {"location_id": location_id, "configured": row is not None, "jurisdiction": p.jurisdiction,
                 "week_start_day": p.week_start_day, "regular_workday_hours": p.regular_workday_hours,
                 "workplace_type": p.workplace_type, "timezone": str(tzu.location_tz_by_id(location_id)),
-                "attendance": att, "rounding_note": ROUNDING_NOTE if att["rounding_minutes"] else None}
+                "attendance": att, "rounding_note": ROUNDING_NOTE if att["rounding_minutes"] else None,
+                "pay_frequency": (row.pay_frequency if row else None) or "biweekly",
+                "pay_period_anchor": row.pay_period_anchor.isoformat() if row and row.pay_period_anchor else None}
 
     # ── Employee classification and agreements ──────────────────────────────────
     _CLASS_FIELDS = ("labor_classification", "is_student", "daily_hours_agreement", "weekly_hours_agreement",

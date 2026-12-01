@@ -273,6 +273,8 @@ class AttendanceService:
         done = []
         done += self._missed_clock_ins(now)
         done += self._open_entries(now)
+        from services.pay_period_service import PayPeriodService
+        done += PayPeriodService().reminders(now)
         return done
 
     def _missed_clock_ins(self, now):

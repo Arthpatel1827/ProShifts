@@ -104,3 +104,82 @@ def set_exception_status(exception_id):
     data = request.get_json(silent=True) or {}
     return _run(lambda: attendance.resolve(caller_user_id=_me(), exception_id=exception_id,
                                            status=data.get("status"), note=data.get("note")))
+
+
+# ── Pay periods and timesheets (milestone 4) ────────────────────────────────────
+from flask import Response  # noqa: E402
+
+from services.pay_period_service import PayPeriodService  # noqa: E402
+
+periods = PayPeriodService()
+
+
+@router.get("/pay-periods")
+@jwt_required()
+def list_pay_periods():
+    return _run(lambda: periods.list(caller_user_id=_me(), location_id=_location()))
+
+
+@router.get("/pay-periods/<int:period_id>")
+@jwt_required()
+def get_pay_period(period_id):
+    return _run(lambda: periods.get(caller_user_id=_me(), period_id=period_id))
+
+
+@router.get("/pay-periods/<int:period_id>/timesheets/<int:user_id>")
+@jwt_required()
+def get_timesheet(period_id, user_id):
+    return _run(lambda: periods.timesheet(caller_user_id=_me(), period_id=period_id, user_id=user_id))
+
+
+@router.get("/my-timesheet")
+@jwt_required()
+def my_timesheet():
+    return _run(lambda: periods.my_timesheet(user_id=_me(), day=request.args.get("date")))
+
+
+def _user_arg():
+    uid = (request.get_json(silent=True) or {}).get("user_id")
+    if not uid:
+        raise ValueError("user_id is required")
+    return int(uid)
+
+
+@router.post("/pay-periods/<int:period_id>/approve")
+@jwt_required()
+def approve_timesheet(period_id):
+    return _run(lambda: periods.approve(caller_user_id=_me(), period_id=period_id, user_id=_user_arg()))
+
+
+@router.post("/pay-periods/<int:period_id>/unapprove")
+@jwt_required()
+def unapprove_timesheet(period_id):
+    return _run(lambda: periods.unapprove(caller_user_id=_me(), period_id=period_id, user_id=_user_arg()))
+
+
+@router.post("/pay-periods/<int:period_id>/close")
+@jwt_required()
+def close_pay_period(period_id):
+    return _run(lambda: periods.close(caller_user_id=_me(), period_id=period_id))
+
+
+@router.post("/pay-periods/<int:period_id>/reopen")
+@jwt_required()
+def reopen_pay_period(period_id):
+    reason = (request.get_json(silent=True) or {}).get("reason")
+    return _run(lambda: periods.reopen(caller_user_id=_me(), period_id=period_id, reason=reason))
+
+
+@router.get("/pay-periods/<int:period_id>/export.csv")
+@jwt_required()
+def export_pay_period(period_id):
+    try:
+        text, filename = periods.export_csv(caller_user_id=_me(), period_id=period_id)
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return Response(text, mimetype="text/csv",
+                    headers={"Content-Disposition": f'attachment; filename="{filename}"'})

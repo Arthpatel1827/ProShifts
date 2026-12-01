@@ -1,0 +1,415 @@
+# services/pay_period_service.py
+"""Pay periods and timesheet closing (Workforce Rules Engine, milestone 4).
+
+- Periods are weekly or biweekly per store, counted from an anchor date (store-local dates).
+- A timesheet = one employee's time AT THIS STORE in the period: scheduled vs worked, regular vs
+  overtime (overtime from the rules engine, which counts hours at every store of the employer,
+  per ESA work week), eating and rest breaks, missing punches, manager corrections, attendance
+  exceptions and unresolved compliance findings.
+- Approving freezes the numbers (snapshot + rule-set versions). Closing needs every timesheet
+  approved and no open punches; afterwards time in the period can't be corrected. Only an owner
+  (Owner / General Manager) can reopen, with a reason; every close and reopen is kept in history.
+- The CSV export reads the frozen snapshots, so it always matches what was approved.
+"""
+from __future__ import annotations
+
+import csv
+import io
+from datetime import date, datetime, timedelta
+
+from extensions import db
+from models import (AttendanceException, Employment, LaborPolicy, PayPeriod, Shift, ShiftAssignment, TimeEntry,
+                    TimeEntryAudit, TimesheetApproval)
+from rules.engine import work_spans, work_week_start
+from services.compliance_service import ComplianceService, _employment_at, _role
+from utils import timezones as tzu
+from utils.roles import APPROVER_ROLES, MANAGER_ROLES, OWNER_ROLES
+
+FREQUENCIES = {"weekly": 7, "biweekly": 14}
+compliance = ComplianceService()
+
+
+def _can(user_id, location_id, roles, what):
+    if _role(_employment_at(user_id, location_id)) not in roles:
+        raise PermissionError(what)
+
+
+def _h(minutes):
+    return round(minutes / 60, 2)
+
+
+class PayPeriodService:
+
+    # ── Settings and period dates ────────────────────────────────────────────────
+    @staticmethod
+    def settings(location_id):
+        row = LaborPolicy.query.get(location_id)
+        week_day = row.week_start_day if row else 0
+        freq = (row.pay_frequency if row else None) or "biweekly"
+        anchor = row.pay_period_anchor if row and row.pay_period_anchor else None
+        if anchor is None:
+            d0 = date(2026, 1, 1)
+            anchor = d0 - timedelta(days=(d0.weekday() - week_day) % 7)
+        return freq, anchor
+
+    @staticmethod
+    def validate_settings(data):
+        out = {}
+        if "pay_frequency" in data:
+            if data["pay_frequency"] not in FREQUENCIES:
+                raise ValueError("pay_frequency must be weekly or biweekly")
+            out["pay_frequency"] = data["pay_frequency"]
+        if "pay_period_anchor" in data:
+            if data["pay_period_anchor"] in (None, ""):
+                out["pay_period_anchor"] = None
+            else:
+                d = tzu.parse_date(data["pay_period_anchor"])
+                if not d:
+                    raise ValueError("pay_period_anchor must be YYYY-MM-DD")
+                out["pay_period_anchor"] = d
+        return out
+
+    def bounds_for(self, location_id, day: date):
+        freq, anchor = self.settings(location_id)
+        length = FREQUENCIES[freq]
+        k = (day - anchor).days // length
+        start = anchor + timedelta(days=k * length)
+        return start, start + timedelta(days=length - 1)
+
+    def period_for(self, location_id, day: date) -> PayPeriod:
+        start, end = self.bounds_for(location_id, day)
+        row = PayPeriod.query.filter_by(location_id=location_id, start_date=start).first()
+        if row is None:
+            # A row may exist with other bounds after a settings change: keep it, it's history.
+            row = PayPeriod(location_id=location_id, start_date=start, end_date=end, status="open", history=[])
+            db.session.add(row)
+            db.session.commit()
+        return row
+
+    # ── Lists ────────────────────────────────────────────────────────────────────
+    def list(self, *, caller_user_id, location_id, count=6):
+        _can(caller_user_id, location_id, MANAGER_ROLES, "Supervisor or above at this store required")
+        tz = tzu.location_tz_by_id(location_id)
+        today = tzu.local_today(tz)
+        rows, day = [], today
+        for _ in range(count):
+            p = self.period_for(location_id, day)
+            rows.append(p)
+            day = p.start_date - timedelta(days=1)
+        closed_older = (PayPeriod.query.filter(PayPeriod.location_id == location_id, PayPeriod.status == "closed",
+                                               PayPeriod.start_date < rows[-1].start_date)
+                        .order_by(PayPeriod.start_date.desc()).limit(6).all())
+        freq, anchor = self.settings(location_id)
+        return {"location_id": location_id, "pay_frequency": freq, "anchor": anchor.isoformat(),
+                "today": today.isoformat(),
+                "periods": [self._period_dict(p, today) for p in rows + closed_older]}
+
+    def _period_dict(self, p, today=None):
+        approvals = TimesheetApproval.query.filter_by(period_id=p.period_id).count()
+        return {"period_id": p.period_id, "location_id": p.location_id, "start_date": p.start_date.isoformat(),
+                "end_date": p.end_date.isoformat(), "status": p.status,
+                "current": bool(today and p.start_date <= today <= p.end_date),
+                "ended": bool(today and today > p.end_date), "approved_count": approvals,
+                "closed_by": p.closed_by, "closed_at": p.closed_at.isoformat() if p.closed_at else None,
+                "history": p.history or []}
+
+    # ── Timesheets ──────────────────────────────────────────────────────────────
+    def _people(self, p):
+        """Everyone with time or a shift at this store in the period, plus its active staff."""
+        tz = tzu.location_tz_by_id(p.location_id)
+        lo, _ = tzu.day_bounds(tz, p.start_date)
+        _, hi = tzu.day_bounds(tz, p.end_date)
+        ids = {e.user_id for e in Employment.query.filter_by(location_id=p.location_id, status="active").all()
+               if (e.role.name.lower() if e.role else "") not in OWNER_ROLES}
+        ids |= {a.user_id for a in ShiftAssignment.query.join(Shift, Shift.shift_id == ShiftAssignment.shift_id)
+                .filter(Shift.location_id == p.location_id, Shift.start_time >= lo, Shift.start_time < hi).all()}
+        ids |= {t.user_id for t in self._store_entries_q(p.location_id, lo, hi).all()}
+        return sorted(ids)
+
+    @staticmethod
+    def _store_entries_q(location_id, lo, hi, user_id=None):
+        q = (TimeEntry.query.outerjoin(Shift, Shift.shift_id == TimeEntry.shift_id)
+             .filter(TimeEntry.clock_in >= lo, TimeEntry.clock_in < hi,
+                     db.or_(Shift.location_id == location_id,
+                            db.and_(TimeEntry.shift_id.is_(None),
+                                    TimeEntry.user_id.in_(db.session.query(Employment.user_id)
+                                                          .filter(Employment.location_id == location_id))))))
+        if user_id is not None:
+            q = q.filter(TimeEntry.user_id == user_id)
+        return q.order_by(TimeEntry.clock_in)
+
+    def build_timesheet(self, p, user_id):
+        loc = p.location_id
+        tz = tzu.location_tz_by_id(loc)
+        lo, _ = tzu.day_bounds(tz, p.start_date)
+        _, hi = tzu.day_bounds(tz, p.end_date)
+        emp = (_employment_at(user_id, loc)
+               or Employment.query.filter_by(user_id=user_id, status="active").order_by(Employment.emp_id).first())
+        entries = self._store_entries_q(loc, lo, hi, user_id).all()
+        entry_ids = {t.entry_id for t in entries}
+
+        # Rules engine per work week overlapping the period (employer-wide hours, ESA weeks)
+        policy = compliance.policy_facts(loc)
+        overtime_by_entry, findings, versions = {}, [], set()
+        if emp:
+            ws = work_week_start(p.start_date, policy.week_start_day)
+            while ws <= p.end_date:
+                res = compliance.evaluate_employee(emp, loc, ws)
+                versions.add(f"{res['jurisdiction']} {res['ruleset_version']}")
+                for k, v in res["overtime_by_entry"].items():
+                    overtime_by_entry[int(k)] = overtime_by_entry.get(int(k), 0) + v
+                findings += [f for f in res["findings"]
+                             if p.start_date.isoformat() <= f["date"] <= p.end_date.isoformat()]
+                ws += timedelta(days=7)
+
+        facts = {f.entry_id: f for f in (compliance.work_facts(user_id, emp.comp_id, lo - timedelta(days=1),
+                                                                hi + timedelta(days=1)) if emp else [])}
+        rows, tot = [], dict(worked=0.0, overtime=0.0, eating=0.0, paid_eating=0.0, rest=0.0, payable=0.0)
+        missing = []
+        for t in entries:
+            f = facts.get(t.entry_id)
+            if t.clock_out is None or f is None:
+                missing.append({"entry_id": t.entry_id, "clock_in": tzu.as_aware_utc(t.clock_in).isoformat()})
+                continue
+            worked = sum((e - s).total_seconds() / 60 for s, e, _ in work_spans(f))
+            eating = sum(b.minutes for b in f.breaks if b.kind == "eating")
+            paid_eating = sum(b.minutes for b in f.breaks if b.kind == "eating" and b.paid)
+            rest = sum(b.minutes for b in f.breaks if b.kind == "rest")
+            ot = min(overtime_by_entry.get(t.entry_id, 0.0), worked)
+            delta = 0.0
+            if t.payable_clock_in is not None or t.payable_clock_out is not None:
+                pin = tzu.as_aware_utc(t.payable_clock_in or t.clock_in)
+                pout = tzu.as_aware_utc(t.payable_clock_out or t.clock_out)
+                delta = ((pout - pin) - (tzu.as_aware_utc(t.clock_out) - tzu.as_aware_utc(t.clock_in))).total_seconds() / 60
+            payable = worked + paid_eating + delta
+            for k, v in (("worked", worked), ("overtime", ot), ("eating", eating), ("paid_eating", paid_eating),
+                         ("rest", rest), ("payable", payable)):
+                tot[k] += v
+            rows.append({"entry_id": t.entry_id, "date": tzu.as_aware_utc(t.clock_in).astimezone(tz).date().isoformat(),
+                         "clock_in": tzu.as_aware_utc(t.clock_in).isoformat(),
+                         "clock_out": tzu.as_aware_utc(t.clock_out).isoformat(),
+                         "payable_clock_in": tzu.as_aware_utc(t.payable_clock_in).isoformat() if t.payable_clock_in else None,
+                         "payable_clock_out": tzu.as_aware_utc(t.payable_clock_out).isoformat() if t.payable_clock_out else None,
+                         "clock_in_source": t.clock_in_source, "clock_out_source": t.clock_out_source,
+                         "auto_punched_out": bool(t.auto_punched_out), "worked_hours": _h(worked),
+                         "overtime_hours": _h(ot), "eating_minutes": round(eating), "rest_minutes": round(rest),
+                         "corrected": t.corrected_at is not None})
+
+        corrections = (TimeEntryAudit.query.filter(TimeEntryAudit.entry_id.in_(entry_ids or {-1}),
+                                                   TimeEntryAudit.changed_by.isnot(None)).count())
+        system_changes = (TimeEntryAudit.query.filter(TimeEntryAudit.entry_id.in_(entry_ids or {-1}),
+                                                      TimeEntryAudit.changed_by.is_(None)).count())
+        scheduled = sum(max((tzu.as_aware_utc(s.end_time) - tzu.as_aware_utc(s.start_time)).total_seconds() / 60
+                            - (s.break_minutes or 0), 0)
+                        for s in Shift.query.join(ShiftAssignment, ShiftAssignment.shift_id == Shift.shift_id)
+                        .filter(ShiftAssignment.user_id == user_id, Shift.location_id == loc,
+                                Shift.status == "published", Shift.start_time >= lo, Shift.start_time < hi).all())
+        open_exc = AttendanceException.query.filter(
+            AttendanceException.user_id == user_id, AttendanceException.location_id == loc,
+            AttendanceException.status.in_(["open", "acknowledged"]), AttendanceException.kind != "break_reminder",
+            AttendanceException.occurred_on >= p.start_date, AttendanceException.occurred_on <= p.end_date).count()
+        approval = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=user_id).first()
+        unresolved = [f for f in findings if f["severity"] == "exception"]
+        from models import AppUser
+        u = AppUser.query.get(user_id)
+        return {
+            "period_id": p.period_id, "user_id": user_id, "emp_id": emp.emp_id if emp else None,
+            "name": (u.display_name or u.username) if u else None, "email": u.user_email if u else None,
+            "hourly_rate": str(emp.hourly_rate) if emp and emp.hourly_rate is not None else None,
+            "classification": (emp.labor_classification or "standard") if emp else None,
+            "scheduled_hours": _h(scheduled), "worked_hours": _h(tot["worked"]),
+            "regular_hours": _h(tot["worked"] - tot["overtime"]), "overtime_hours": _h(tot["overtime"]),
+            "payable_hours": _h(tot["payable"]), "eating_minutes": round(tot["eating"]),
+            "paid_eating_minutes": round(tot["paid_eating"]), "unpaid_eating_minutes": round(tot["eating"] - tot["paid_eating"]),
+            "rest_break_minutes": round(tot["rest"]), "missing_punches": missing,
+            "manager_corrections": corrections, "system_adjustments": system_changes,
+            "open_exceptions": open_exc, "compliance_findings": findings,
+            "unresolved_compliance": len(unresolved), "entries": rows,
+            "rulesets": sorted(versions),
+            "approved": approval is not None,
+            "approved_by": approval.approved_by if approval else None,
+            "approved_at": approval.approved_at.isoformat() if approval else None,
+        }
+
+    def get(self, *, caller_user_id, period_id):
+        p = self._period(period_id)
+        _can(caller_user_id, p.location_id, MANAGER_ROLES, "Supervisor or above at this store required")
+        today = tzu.local_today(tzu.location_tz_by_id(p.location_id))
+        sheets = [self.build_timesheet(p, uid) for uid in self._people(p)]
+        sheets = [s for s in sheets if s["entries"] or s["missing_punches"] or s["scheduled_hours"] or s["approved"]]
+        summary = {
+            "timesheets": len(sheets), "approved": sum(s["approved"] for s in sheets),
+            "awaiting_approval": sum(not s["approved"] for s in sheets),
+            "with_exceptions": sum(1 for s in sheets if s["open_exceptions"] or s["unresolved_compliance"]),
+            "incomplete": sum(1 for s in sheets if s["missing_punches"]),
+            "worked_hours": round(sum(s["worked_hours"] for s in sheets), 2),
+            "overtime_hours": round(sum(s["overtime_hours"] for s in sheets), 2),
+        }
+        return {"period": self._period_dict(p, today), "summary": summary, "timesheets": sheets}
+
+    def timesheet(self, *, caller_user_id, period_id, user_id):
+        p = self._period(period_id)
+        if user_id != caller_user_id:
+            _can(caller_user_id, p.location_id, MANAGER_ROLES, "Supervisor or above at this store required")
+        elif not Employment.query.filter_by(user_id=user_id, location_id=p.location_id).first():
+            raise PermissionError("Not an employee at this store")
+        return {"period": self._period_dict(p), "timesheet": self.build_timesheet(p, user_id)}
+
+    def my_timesheet(self, *, user_id, day=None):
+        emp = Employment.query.filter_by(user_id=user_id, status="active").order_by(Employment.emp_id).first()
+        if not emp or not emp.location_id:
+            raise LookupError("No active job found")
+        tz = tzu.location_tz_by_id(emp.location_id)
+        d = tzu.parse_date(day) if day else tzu.local_today(tz)
+        if not d:
+            raise ValueError("date must be YYYY-MM-DD")
+        p = self.period_for(emp.location_id, d)
+        return {"period": self._period_dict(p, tzu.local_today(tz)), "timesheet": self.build_timesheet(p, user_id)}
+
+    # ── Approve, close, reopen ───────────────────────────────────────────────────
+    def approve(self, *, caller_user_id, period_id, user_id):
+        p = self._period(period_id)
+        _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
+        if p.status == "closed":
+            raise ValueError("This pay period is closed")
+        if user_id == caller_user_id and _role(_employment_at(caller_user_id, p.location_id)) not in OWNER_ROLES:
+            raise PermissionError("You can't approve your own timesheet; ask an owner")
+        sheet = self.build_timesheet(p, user_id)
+        if sheet["missing_punches"]:
+            raise ValueError("This timesheet has a punch with no clock-out. Correct it before approving.")
+        row = TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).first()
+        if row:
+            raise ValueError("Already approved")
+        db.session.add(TimesheetApproval(period_id=period_id, user_id=user_id, approved_by=caller_user_id,
+                                         approved_at=datetime.utcnow(), snapshot=sheet))
+        db.session.commit()
+        return self.build_timesheet(p, user_id)
+
+    def unapprove(self, *, caller_user_id, period_id, user_id):
+        p = self._period(period_id)
+        _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
+        if p.status == "closed":
+            raise ValueError("This pay period is closed; reopen it first")
+        TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).delete()
+        db.session.commit()
+        return self.build_timesheet(p, user_id)
+
+    def close(self, *, caller_user_id, period_id):
+        p = self._period(period_id, lock=True)
+        _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
+        if p.status == "closed":
+            raise ValueError("Already closed")
+        today = tzu.local_today(tzu.location_tz_by_id(p.location_id))
+        if today <= p.end_date:
+            raise ValueError("A pay period can only be closed after its last day")
+        sheets = [self.build_timesheet(p, uid) for uid in self._people(p)]
+        waiting = [s["name"] for s in sheets
+                   if (s["entries"] or s["missing_punches"]) and not s["approved"]]
+        if waiting:
+            raise ValueError(f"Approve every timesheet first: {', '.join(n or '?' for n in waiting)}")
+        p.status, p.closed_by, p.closed_at = "closed", caller_user_id, datetime.utcnow()
+        p.history = (p.history or []) + [{"action": "closed", "by": caller_user_id, "at": p.closed_at.isoformat()}]
+        db.session.commit()
+        return self._period_dict(p, today)
+
+    def reopen(self, *, caller_user_id, period_id, reason):
+        p = self._period(period_id, lock=True)
+        _can(caller_user_id, p.location_id, OWNER_ROLES, "Only an owner or general manager can reopen a pay period")
+        if p.status != "closed":
+            raise ValueError("This pay period isn't closed")
+        reason = (reason or "").strip()
+        if len(reason) < 3:
+            raise ValueError("Give a reason for reopening (it's kept in the history)")
+        p.status, p.closed_by, p.closed_at = "open", None, None
+        p.history = (p.history or []) + [{"action": "reopened", "by": caller_user_id,
+                                          "at": datetime.utcnow().isoformat(), "reason": reason[:500]}]
+        db.session.commit()
+        return self._period_dict(p, tzu.local_today(tzu.location_tz_by_id(p.location_id)))
+
+    # ── Export ──────────────────────────────────────────────────────────────────
+    COLUMNS = ["employee_id", "emp_id", "name", "email", "store", "period_start", "period_end", "hourly_rate",
+               "regular_hours", "overtime_hours", "worked_hours", "payable_hours", "scheduled_hours",
+               "paid_eating_minutes", "unpaid_eating_minutes", "rest_break_minutes", "manager_corrections",
+               "system_adjustments", "approved_by", "approved_at", "rulesets"]
+
+    def export_csv(self, *, caller_user_id, period_id):
+        p = self._period(period_id)
+        _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
+        if p.status != "closed":
+            raise ValueError("Close the pay period before exporting (the export uses approved timesheets)")
+        from models import Location
+        store = Location.query.get(p.location_id).loc_name
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(self.COLUMNS)
+        for a in TimesheetApproval.query.filter_by(period_id=period_id).order_by(TimesheetApproval.user_id).all():
+            s = a.snapshot
+            row = {**s, "employee_id": s["user_id"], "store": store, "period_start": p.start_date.isoformat(),
+                   "period_end": p.end_date.isoformat(), "approved_by": a.approved_by,
+                   "approved_at": a.approved_at.isoformat(), "rulesets": "; ".join(s.get("rulesets", []))}
+            w.writerow([_csv_safe(row.get(c, "")) for c in self.COLUMNS])
+        return buf.getvalue(), f"payroll_{store.replace(' ', '_')}_{p.start_date}_{p.end_date}.csv"
+
+    # ── Guards and reminders ─────────────────────────────────────────────────────
+    @staticmethod
+    def is_locked(entry: TimeEntry) -> bool:
+        """True when the entry falls in a closed pay period of its store."""
+        from services.attendance_service import entry_location
+        loc = entry_location(entry)
+        if not loc:
+            return False
+        d = tzu.as_aware_utc(entry.clock_in).astimezone(tzu.location_tz_by_id(loc)).date()
+        return PayPeriod.query.filter(PayPeriod.location_id == loc, PayPeriod.status == "closed",
+                                      PayPeriod.start_date <= d, PayPeriod.end_date >= d).first() is not None
+
+    def reminders(self, now=None):
+        """Once per period: the day before it ends, and once it has ended with timesheets waiting.
+        Called from the attendance sweep (every minute); idempotent through the period's history."""
+        from services.attendance_service import notif
+        sent = []
+        for p in PayPeriod.query.filter_by(status="open").all():
+            tz = tzu.location_tz_by_id(p.location_id)
+            today = (tzu.as_aware_utc(now).astimezone(tz).date() if now else tzu.local_today(tz))
+            hist = p.history or []
+            done = {h.get("action") for h in hist}
+            action = None
+            if today > p.end_date and "ended_notified" not in done:
+                action, title = "ended_notified", "Timesheets to approve"
+                body = f"The pay period {p.start_date:%b %d} – {p.end_date:%b %d} has ended. Review and approve timesheets, then close it."
+            elif today == p.end_date and "closing_notified" not in done:
+                action, title = "closing_notified", "Pay period ends today"
+                body = f"The pay period {p.start_date:%b %d} – {p.end_date:%b %d} ends today. Check for missing punches."
+            if not action:
+                continue
+            p.history = hist + [{"action": action, "at": datetime.utcnow().isoformat()}]
+            db.session.commit()
+            for e in Employment.query.filter_by(location_id=p.location_id, status="active").all():
+                if e.role and e.role.name.lower() in APPROVER_ROLES:
+                    notif.create(user_id=e.user_id, notif_type="pay_period", title=title, body=body,
+                                 data={"period_id": p.period_id, "location_id": p.location_id})
+            sent.append((action, p.period_id))
+        return sent
+
+    @staticmethod
+    def _period(period_id, lock=False):
+        q = PayPeriod.query.filter_by(period_id=period_id)
+        if lock:
+            q = q.with_for_update()
+        p = q.first()
+        if not p:
+            raise LookupError("Pay period not found")
+        return p
+
+
+def _csv_safe(v):
+    """Spreadsheet formula injection guard for names and emails."""
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@") and not _is_number(s) else s
+
+
+def _is_number(s):
+    try:
+        float(s)
+        return True
+    except ValueError:
+        return False
