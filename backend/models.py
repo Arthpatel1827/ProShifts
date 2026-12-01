@@ -63,6 +63,8 @@ class AppUser(db.Model):
     display_name  = db.Column(Text)
     push_token    = db.Column(Text, nullable=True)
     created_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    # Only used by the rules engine's minimum-age check (OHSA Reg. 851 s. 4); optional.
+    birth_date    = db.Column(Date, nullable=True)
 
     documents         = db.relationship("UserDocument",    back_populates="user", cascade="all, delete-orphan")
     employments       = db.relationship("Employment",      back_populates="user", cascade="all, delete-orphan")
@@ -134,6 +136,15 @@ class Employment(db.Model):
     # The same PIN, encrypted (Fernet, key derived from KIOSK_PIN_SECRET), so the employee can
     # see it on their own profile. Never sent to anyone else. NULL for PINs set before it existed.
     kiosk_pin_encrypted  = db.Column(Text, nullable=True)
+    # ── Workforce Rules Engine (docs/rules-engine/) ──
+    # Which jurisdiction exemptions apply: standard | manager_supervisor | it_professional.
+    labor_classification   = db.Column(Text, nullable=False, default="standard", server_default="standard")
+    is_student             = db.Column(Boolean, nullable=False, default=False, server_default=db.false())
+    # Written/electronic agreements the employee signed (None = no agreement).
+    daily_hours_agreement  = db.Column(db.Numeric(4, 1), nullable=True)    # ESA s. 17(2)
+    weekly_hours_agreement = db.Column(db.Numeric(5, 1), nullable=True)    # ESA s. 17(3)
+    split_eating_agreement = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 20(2)
+    short_rest_agreement   = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 18(3)
 
     user     = db.relationship("AppUser",  back_populates="employments")
     company  = db.relationship("Company",  back_populates="employments")
@@ -323,6 +334,10 @@ class BreakEntry(db.Model):
     break_start      = db.Column(DateTime(timezone=True), nullable=False)
     break_end        = db.Column(DateTime(timezone=True), nullable=True)
     duration_minutes = db.Column(Integer, nullable=True)
+    # eating | rest. NULL on breaks recorded before the rules engine: read as eating when 30+
+    # minutes, rest otherwise. paid NULL = the company's paid-break setting.
+    kind             = db.Column(Text, nullable=True)
+    paid             = db.Column(Boolean, nullable=True)
 
     time_entry = db.relationship("TimeEntry", back_populates="breaks")
 
@@ -347,6 +362,36 @@ class TimeEntryAudit(db.Model):
 
 
 # ── 13c. KioskDevice ──────────────────────────────────────────────────────────
+class LaborPolicy(db.Model):
+    """One store's labor rules setup: which jurisdiction's rule set applies and the store's own
+    choices inside it. The legal numbers live in backend/rules/jurisdictions/, never here."""
+    __tablename__ = "labor_policy"
+
+    location_id           = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), primary_key=True)
+    jurisdiction          = db.Column(Text, nullable=False, default="CA-ON")
+    week_start_day        = db.Column(Integer, nullable=False, default=0)      # 0 = Monday (the schedule's week)
+    regular_workday_hours = db.Column(db.Numeric(4, 1), nullable=True)         # if longer than 8 (ESA s. 17(1)(a))
+    workplace_type        = db.Column(Text, nullable=False, default="other")   # other | factory | logging
+    updated_by            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    updated_at            = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ComplianceAudit(db.Model):
+    """Every change to a store's labor policy or an employee's classification and agreements:
+    who, when, before, after. Rows are only ever added."""
+    __tablename__ = "compliance_audit"
+
+    audit_id    = db.Column(BigInteger, primary_key=True)
+    comp_id     = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="SET NULL"), nullable=True)
+    subject     = db.Column(Text, nullable=False)        # policy | classification
+    subject_id  = db.Column(BigInteger, nullable=False)  # location_id or emp_id
+    changed_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    changed_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    old_value   = db.Column(db.JSON, nullable=True)
+    new_value   = db.Column(db.JSON, nullable=False)
+
+
 class KioskDevice(db.Model):
     """A punch-in tablet a manager set up at a location. Staff don't sign in on it: the
     device token (stored hashed) says which location it is."""
