@@ -6,7 +6,7 @@ import { getCurrentUser } from "@/lib/api/auth";
 import { listLocations } from "@/lib/api/locations";
 import { getPendingCounts, type PendingCounts } from "@/lib/api/requests";
 import { useQuery } from "@/lib/hooks/use-query";
-import { APPROVER_ROLES, MANAGER_ROLES } from "@/lib/theme/tokens";
+import { APPROVER_ROLES, OWNER_ROLES, MANAGER_ROLES } from "@/lib/theme/tokens";
 import { safeTz } from "@/lib/format";
 import type { Location, User } from "@/lib/types";
 
@@ -23,6 +23,8 @@ type ManagerContextValue = {
     refreshLocations: () => Promise<void>;
     /** Owners and managers can approve requests; supervisors can view them. */
     canApprove: boolean;
+    /** Owner or General Manager: owner powers (e.g. reopening a closed pay period). */
+    isOwner: boolean;
     pending: PendingCounts | undefined;
     refreshPending: () => Promise<void>;
     ready: boolean;
@@ -93,6 +95,7 @@ export function ManagerProvider({ children }: { children: React.ReactNode }) {
         setLocationId,
         refreshLocations: locs.refetch,
         canApprove: APPROVER_ROLES.includes(role as (typeof APPROVER_ROLES)[number]),
+        isOwner: OWNER_ROLES.includes(role as (typeof OWNER_ROLES)[number]),
         pending: pending.data,
         refreshPending: pending.refetch,
         ready: !!me.data && !!locs.data,

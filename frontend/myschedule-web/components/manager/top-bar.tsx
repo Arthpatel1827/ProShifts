@@ -11,6 +11,8 @@ const PAGE_TITLES: Record<string, string> = {
     "/manager/dashboard": "Dashboard",
     "/manager/schedule": "Schedule",
     "/manager/timesheets": "Timesheets",
+    "/manager/pay-periods": "Pay periods",
+    "/manager/compliance": "Compliance",
     "/manager/team": "Team",
     "/manager/analytics": "Analytics",
     "/manager/requests": "Requests",

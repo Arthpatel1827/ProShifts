@@ -196,6 +196,13 @@ export default function AdminDashboardScreen({ navigation }: any) {
             onPress: () => navigation.navigate('ClockManagement', { locationId: locationId ?? 0 }),
         },
         {
+            icon: 'shield-checkmark-outline',
+            label: 'Attendance',
+            description: 'Late, missed punches, eating periods, overtime.',
+            color: '#DC2626',
+            onPress: () => navigation.navigate('AttendanceReview', { locationId: locationId ?? 0 }),
+        },
+        {
             icon: 'stats-chart-outline',
             label: 'Analytics',
             description: 'Track hours, labor cost and overtime.',

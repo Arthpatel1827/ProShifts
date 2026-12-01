@@ -183,3 +183,15 @@ def export_pay_period(period_id):
         return jsonify({"error": str(e)}), 400
     return Response(text, mimetype="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
+
+
+# ── Manager dashboard (milestone 5) ─────────────────────────────────────────────
+from services.compliance_dashboard_service import ComplianceDashboardService  # noqa: E402
+
+dashboard = ComplianceDashboardService()
+
+
+@router.get("/dashboard")
+@jwt_required()
+def compliance_dashboard():
+    return _run(lambda: dashboard.get(caller_user_id=_me(), location_id=_location()))

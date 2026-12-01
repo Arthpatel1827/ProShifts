@@ -4,6 +4,8 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
     LogOut,
+    ShieldCheck,
+    Wallet,
     PanelLeftClose,
     PanelLeftOpen,
     LayoutDashboard,
@@ -25,6 +27,8 @@ const NAV_ITEMS = [
     { href: "/manager/dashboard", label: "Dashboard", icon: LayoutDashboard },
     { href: "/manager/schedule", label: "Schedule", icon: Calendar },
     { href: "/manager/timesheets", label: "Timesheets", icon: Clock },
+    { href: "/manager/pay-periods", label: "Pay periods", icon: Wallet },
+    { href: "/manager/compliance", label: "Compliance", icon: ShieldCheck },
     { href: "/manager/team", label: "Team", icon: Users },
     { href: "/manager/analytics", label: "Analytics", icon: BarChart3 },
     { href: "/manager/requests", label: "Requests", icon: ListChecks, badge: "pending" as const },

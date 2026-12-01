@@ -524,3 +524,52 @@ export type AutoScheduleSettings = {
     next_week_start: string | null;
     last_run: ScheduledPublish | null;
 };
+
+// ── Workforce Rules Engine: attendance, timesheets, exceptions ─────────────────
+export type AttendanceExceptionItem = {
+    exception_id: number; user_id: number; name: string; kind: string; title: string;
+    severity: 'exception' | 'warning' | 'info'; occurred_on: string; minutes: number | null;
+    description: string; status: 'open' | 'acknowledged' | 'resolved' | 'dismissed'; resolution_note: string | null;
+};
+
+export type MyTimesheet = {
+    period: { period_id: number; start_date: string; end_date: string; status: 'open' | 'closed'; current: boolean };
+    timesheet: {
+        worked_hours: number; regular_hours: number; overtime_hours: number; payable_hours: number;
+        scheduled_hours: number; unpaid_eating_minutes: number; paid_eating_minutes: number; rest_break_minutes: number;
+        approved: boolean; missing_punches: { entry_id: number; clock_in: string }[];
+        entries: { entry_id: number; date: string; clock_in: string; clock_out: string; worked_hours: number;
+                   overtime_hours: number; auto_punched_out: boolean; corrected: boolean }[];
+    };
+};
+
+export type AttendanceDashboard = {
+    attendance: {
+        working: { user_id: number; name: string; entry_id: number; since: string; on_break: boolean; minutes_since_eating: number; eating_due_at: string; minutes_past_shift_end?: number | null }[];
+        not_clocked_in: { user_id: number; name: string; shift_id: number; start: string; minutes_late?: number }[];
+    };
+    breaks: {
+        approaching: { user_id: number; name: string; entry_id: number; eating_due_at: string; minutes_since_eating: number }[];
+        overdue: { user_id: number; name: string; entry_id: number; minutes_since_eating: number }[];
+    };
+    hours: { user_id: number; name: string; worked_hours: number; overtime_hours: number; projected_hours: number | null; status: 'ok' | 'approaching' | 'overtime'; exempt: string | null }[];
+    open_exception_total: number;
+    disclaimer: string;
+};
+
+export const ComplianceAPI = {
+    myTimesheet: (date?: string) =>
+        api.get<MyTimesheet>('/compliance/my-timesheet', { params: date ? { date } : {} }),
+
+    myExceptions: () =>
+        api.get<{ exceptions: AttendanceExceptionItem[] }>('/compliance/exceptions/mine'),
+
+    dashboard: (location_id: number) =>
+        api.get<AttendanceDashboard>('/compliance/dashboard', { params: { location_id } }),
+
+    exceptions: (location_id: number, status = 'open,acknowledged') =>
+        api.get<{ exceptions: AttendanceExceptionItem[] }>('/compliance/exceptions', { params: { location_id, status } }),
+
+    setStatus: (exception_id: number, status: AttendanceExceptionItem['status'], note?: string) =>
+        api.post<AttendanceExceptionItem>(`/compliance/exceptions/${exception_id}/status`, { status, note }),
+};

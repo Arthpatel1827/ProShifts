@@ -11,6 +11,8 @@ import SwapShiftScreen from '../screens/SwapShiftScreen';
 import MySwapsScreen from '../screens/MySwapsScreen';
 import ClockInScreen from '../screens/ClockInScreen';
 import TimesheetScreen from '../screens/TimesheetScreen';
+import MyAttendanceScreen from '../screens/MyAttendanceScreen';
+import AttendanceReviewScreen from '../screens/admin/AttendanceReviewScreen';
 import ClockPinScreen from '../screens/ClockPinScreen';
 import TeamStatusScreen from '../screens/TeamStatusScreen';
 import InviteStaffScreen from '../screens/admin/InviteStaffScreen';
@@ -43,6 +45,8 @@ export type AppStackParamList = {
     ClockIn: undefined;
     ClockPin: undefined;
     Timesheet: undefined;
+    MyAttendance: undefined;
+    AttendanceReview: { locationId: number };
     TeamStatus: { locationId?: number | null };
     Availability: undefined;
     TimeOff: undefined;
@@ -120,6 +124,8 @@ export default function AppStack({ initialRoute = 'Dashboard' }: Props) {
                 component={TimesheetScreen}
                 options={{ headerShown: false }}
             />
+            <Stack.Screen name="MyAttendance" component={MyAttendanceScreen} options={{ headerShown: false }} />
+            <Stack.Screen name="AttendanceReview" component={AttendanceReviewScreen} options={{ headerShown: false }} />
             <Stack.Screen
                 name="ClockPin"
                 component={ClockPinScreen}

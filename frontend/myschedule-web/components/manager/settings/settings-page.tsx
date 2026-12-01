@@ -1,5 +1,6 @@
 "use client";
 
+import { LaborRulesCard } from "@/components/manager/settings/labor-rules-card";
 import { useState } from "react";
 import { AlertTriangle, Check, Crosshair, KeyRound, Loader2, Lock, MapPin, ShieldCheck, Smartphone, Tablet, Trash2, UserCog } from "lucide-react";
 import { useManager } from "@/components/manager/manager-context";
@@ -155,6 +156,8 @@ export default function SettingsPage() {
             {draft.clock_in_method !== "manager_only" && location && (
                 <TabletsCard key={location.id} locationId={location.id} locationName={location.name} readOnly={readOnly} required={draft.clock_in_method === "kiosk_pin"} />
             )}
+
+            {location && <LaborRulesCard key={`labor-${location.id}`} locationId={location.id} readOnly={readOnly} />}
 
             {draft.clock_in_method === "manager_only" && (
                 <Card>
