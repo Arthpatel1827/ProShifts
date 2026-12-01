@@ -107,6 +107,9 @@ class ComplianceService:
             if data["workplace_type"] not in WORKPLACE_TYPES:
                 raise ValueError(f"workplace_type must be one of {', '.join(WORKPLACE_TYPES)}")
             row.workplace_type = data["workplace_type"]
+        from services.attendance_service import validate_policy_fields
+        for key, value in validate_policy_fields(data).items():
+            setattr(row, key, value)
         row.jurisdiction = row.jurisdiction or "CA-ON"
         row.week_start_day = 0 if row.week_start_day is None else row.week_start_day
         row.workplace_type = row.workplace_type or "other"
@@ -132,9 +135,12 @@ class ComplianceService:
     def _policy_dict(self, location_id):
         p = self.policy_facts(location_id)
         row = LaborPolicy.query.get(location_id)
+        from services.attendance_service import ROUNDING_NOTE, policy as attendance_policy
+        att = attendance_policy(location_id)
         return {"location_id": location_id, "configured": row is not None, "jurisdiction": p.jurisdiction,
                 "week_start_day": p.week_start_day, "regular_workday_hours": p.regular_workday_hours,
-                "workplace_type": p.workplace_type, "timezone": str(tzu.location_tz_by_id(location_id))}
+                "workplace_type": p.workplace_type, "timezone": str(tzu.location_tz_by_id(location_id)),
+                "attendance": att, "rounding_note": ROUNDING_NOTE if att["rounding_minutes"] else None}
 
     # ── Employee classification and agreements ──────────────────────────────────
     _CLASS_FIELDS = ("labor_classification", "is_student", "daily_hours_agreement", "weekly_hours_agreement",

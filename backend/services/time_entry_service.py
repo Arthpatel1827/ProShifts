@@ -9,6 +9,8 @@ from utils import timezones as tzu
 from models import TimeEntry, BreakEntry, Shift, ShiftAssignment, Company, Employment, TimeEntryAudit
 from utils.roles import APPROVER_ROLES, MANAGER_ROLES, OWNER_ROLES
 
+from services.attendance_service import AttendanceService, policy as attendance_policy  # noqa: E402
+
 class TimeEntryService:
 
     # ── Clock in ──────────────────────────────────────────────────────────────
@@ -54,7 +56,7 @@ class TimeEntryService:
         elif method == "manager_only":
             raise ValueError("Clock-in is managed by your manager.")
 
-        # ✅ Validate shift time window
+        # Shift time window: the store's attendance policy (default ±15 minutes)
         if shift_id:
             assignment = ShiftAssignment.query.filter_by(
                 shift_id=shift_id, user_id=user_id
@@ -70,8 +72,9 @@ class TimeEntryService:
                 if shift_start.tzinfo is None:
                     shift_start = shift_start.replace(tzinfo=timezone.utc)
 
-                window_open  = shift_start - timedelta(minutes=15)
-                window_close = shift_start + timedelta(minutes=15)
+                pol = attendance_policy(shift.location_id)
+                window_open  = shift_start - timedelta(minutes=pol["early_clock_in_minutes"])
+                window_close = shift_start + timedelta(minutes=pol["late_clock_in_minutes"])
 
                 if now < window_open:
                     mins_until = int((window_open - now).total_seconds() / 60)
@@ -84,7 +87,7 @@ class TimeEntryService:
                     )
                 if now > window_close:
                     raise ValueError(
-                        "Clock-in window has passed (±15 min from shift start). "
+                        f"Clock-in window has passed ({pol['late_clock_in_minutes']} min after shift start). "
                         "Please ask your manager to clock you in manually."
                     )
 
@@ -93,9 +96,11 @@ class TimeEntryService:
             shift_id=shift_id,
             clock_in=datetime.now(timezone.utc),
             notes=notes,
+            clock_in_source="kiosk" if via_kiosk else "employee",
         )
         db.session.add(entry)
         db.session.commit()
+        AttendanceService().after_clock_in(entry)
         return entry
 
     # ── Manager clocks in employee ────────────────────────────────────────────
@@ -124,9 +129,11 @@ class TimeEntryService:
             shift_id=shift_id,
             clock_in=datetime.now(timezone.utc),
             notes=notes,
+            clock_in_source="manager",
         )
         db.session.add(entry)
         db.session.commit()
+        AttendanceService().after_clock_in(entry)
         return entry
 
     # ── Manager clocks out employee ───────────────────────────────────────────
@@ -140,10 +147,10 @@ class TimeEntryService:
         active = self._get_active(target_user_id)
         if not active:
             raise ValueError("Employee is not currently clocked in.")
-        return self._do_clock_out(active)
+        return self._do_clock_out(active, source="manager")
 
     # ── Start break ───────────────────────────────────────────────────────────
-    def start_break(self, *, user_id: int) -> BreakEntry:
+    def start_break(self, *, user_id: int, kind: Optional[str] = None) -> BreakEntry:
         # Locked until commit: two taps arriving together (a double-tap on the tablet or the
         # phone) wait for each other, so the second sees the first break and is refused.
         active = self._get_active(user_id, lock=True)
@@ -165,9 +172,14 @@ class TimeEntryService:
                     f"Maximum {company.max_breaks_per_shift} break(s) allowed per shift."
                 )
 
+        if kind not in (None, "eating", "rest"):
+            raise ValueError("Break type must be eating or rest.")
         brk = BreakEntry(
             entry_id=active.entry_id,
             break_start=datetime.now(timezone.utc),
+            kind=kind,
+            # An eating period follows the company's paid-break setting; a rest break at work is paid.
+            paid=None if kind is None else (bool(company.paid_break) if kind == "eating" and company else kind == "rest"),
         )
         db.session.add(brk)
         db.session.commit()
@@ -220,8 +232,9 @@ class TimeEntryService:
                 if shift_end.tzinfo is None:
                     shift_end = shift_end.replace(tzinfo=timezone.utc)
 
-                window_open  = shift_end - timedelta(minutes=15)
-                window_close = shift_end + timedelta(minutes=15)
+                pol = attendance_policy(shift.location_id)
+                window_open  = shift_end - timedelta(minutes=pol["early_clock_out_minutes"])
+                window_close = shift_end + timedelta(minutes=pol["late_clock_out_minutes"])
 
                 if now < window_open:
                     mins_left = int((window_open - now).total_seconds() / 60)
@@ -233,14 +246,14 @@ class TimeEntryService:
                     )
                 if now > window_close:
                     raise ValueError(
-                        "Clock-out window has passed (±15 min from shift end). "
+                        f"Clock-out window has passed ({pol['late_clock_out_minutes']} min after shift end). "
                         "Please ask your manager to clock you out manually."
                     )
 
         if notes:
             active.notes = notes
 
-        return self._do_clock_out(active)
+        return self._do_clock_out(active, source="employee")
 
     # ── Get active entry ──────────────────────────────────────────────────────
     def get_active(self, user_id: int) -> Optional[TimeEntry]:
@@ -745,7 +758,7 @@ class TimeEntryService:
         return hashed == company.clock_in_pin
 
     @staticmethod
-    def _do_clock_out(active: TimeEntry) -> TimeEntry:
+    def _do_clock_out(active: TimeEntry, source: str = "employee") -> TimeEntry:
         now      = datetime.now(timezone.utc)
         clock_in = active.clock_in
         if clock_in.tzinfo is None:
@@ -763,5 +776,7 @@ class TimeEntryService:
 
         active.clock_out     = now
         active.total_minutes = total_mins
+        active.clock_out_source = active.clock_out_source or source
         db.session.commit()
+        AttendanceService().after_clock_out(active)
         return active

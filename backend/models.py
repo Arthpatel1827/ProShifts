@@ -309,6 +309,14 @@ class TimeEntry(db.Model):
     # Last manager correction (the full history is in time_entry_audit).
     corrected_at  = db.Column(DateTime, nullable=True)
     corrected_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    # Who made each punch: employee | kiosk | manager | system (auto punch-out).
+    clock_in_source  = db.Column(Text, nullable=True)
+    clock_out_source = db.Column(Text, nullable=True)
+    auto_punched_out = db.Column(Boolean, nullable=False, default=False, server_default=db.false())
+    # Times used for pay when the store rounds punches. NULL = the actual times. The actual
+    # clock_in / clock_out are never changed by rounding.
+    payable_clock_in  = db.Column(DateTime(timezone=True), nullable=True)
+    payable_clock_out = db.Column(DateTime(timezone=True), nullable=True)
 
     user   = db.relationship("AppUser", back_populates="time_entries", foreign_keys=[user_id])
     shift  = db.relationship("Shift",   back_populates="time_entries")
@@ -372,6 +380,16 @@ class LaborPolicy(db.Model):
     week_start_day        = db.Column(Integer, nullable=False, default=0)      # 0 = Monday (the schedule's week)
     regular_workday_hours = db.Column(db.Numeric(4, 1), nullable=True)         # if longer than 8 (ESA s. 17(1)(a))
     workplace_type        = db.Column(Text, nullable=False, default="other")   # other | factory | logging
+    # ── Attendance (minutes; defaults keep ProShifts' original ±15-minute windows) ──
+    early_clock_in_minutes  = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_clock_in_minutes   = db.Column(Integer, nullable=False, default=15, server_default="15")
+    early_clock_out_minutes = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_clock_out_minutes  = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_grace_minutes      = db.Column(Integer, nullable=False, default=5, server_default="5")
+    missed_clock_in_minutes = db.Column(Integer, nullable=False, default=15, server_default="15")
+    auto_punch_out_minutes  = db.Column(Integer, nullable=True)                 # after scheduled end; NULL = off
+    rounding_minutes        = db.Column(Integer, nullable=False, default=0, server_default="0")  # 0 = off
+    break_reminder_minutes  = db.Column(Integer, nullable=False, default=30, server_default="30")
     updated_by            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
     updated_at            = db.Column(DateTime, nullable=False, default=datetime.utcnow)
 
@@ -390,6 +408,36 @@ class ComplianceAudit(db.Model):
     changed_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
     old_value   = db.Column(db.JSON, nullable=True)
     new_value   = db.Column(db.JSON, nullable=False)
+
+
+class AttendanceException(db.Model):
+    """Something about attendance a manager should look at: a late arrival, a missed punch, an
+    auto punch-out, a missed eating period. One row per event (dedupe_key), so a job that runs
+    every minute never records or notifies the same thing twice."""
+    __tablename__ = "attendance_exception"
+
+    exception_id  = db.Column(BigInteger, primary_key=True)
+    comp_id       = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    location_id   = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id       = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False, index=True)
+    shift_id      = db.Column(BigInteger, db.ForeignKey("shift.shift_id", ondelete="SET NULL"), nullable=True)
+    entry_id      = db.Column(BigInteger, db.ForeignKey("time_entry.entry_id", ondelete="SET NULL"), nullable=True)
+    kind          = db.Column(Text, nullable=False)
+    severity      = db.Column(Text, nullable=False, default="warning")
+    occurred_on   = db.Column(Date, nullable=False)          # store-local date
+    minutes       = db.Column(Integer, nullable=True)
+    details       = db.Column(db.JSON, nullable=True)
+    status        = db.Column(Text, nullable=False, default="open")   # open | acknowledged | resolved | dismissed
+    resolved_by   = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    resolved_at   = db.Column(DateTime, nullable=True)
+    resolution_note = db.Column(Text, nullable=True)
+    history       = db.Column(db.JSON, nullable=True)        # every status change: who, when, from, to, note
+    dedupe_key    = db.Column(Text, nullable=False, unique=True)
+    created_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('open','acknowledged','resolved','dismissed')", name="ck_attendance_exception_status"),
+    )
 
 
 class KioskDevice(db.Model):

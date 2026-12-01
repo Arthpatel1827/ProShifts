@@ -62,7 +62,8 @@ class TimeEntryController:
     def start_break(self):
         user_id = int(get_jwt_identity())
         try:
-            brk = svc.start_break(user_id=user_id)
+            kind = (request.get_json(silent=True) or {}).get("kind")
+            brk = svc.start_break(user_id=user_id, kind=kind)
             return jsonify({
                 "message":     "Break started",
                 "break_start": brk.break_start.isoformat(),

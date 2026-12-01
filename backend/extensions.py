@@ -88,7 +88,8 @@ def init_extensions(app):
         timezone=app.config["CELERY_TIMEZONE"],
         # Run by `celery ... worker -B` (docker-compose worker). Each run is locked per row.
         beat_schedule={"scheduled-publishing": {"task": "workers.tasks.run_scheduled_publishing",
-                                                "schedule": 60.0}},
+                                                "schedule": 60.0},
+                       "attendance-sweep": {"task": "workers.tasks.run_attendance_sweep", "schedule": 60.0}},
     )
 
     class ContextTask(celery.Task):

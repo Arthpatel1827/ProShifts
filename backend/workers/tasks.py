@@ -38,3 +38,11 @@ def run_scheduled_publishing():
     auto-schedule for locations that turned it on. Safe to run on several workers."""
     from services.auto_publish_service import AutoPublishService
     return AutoPublishService().run_due()
+
+
+@celery.task(name="workers.tasks.run_attendance_sweep")
+def run_attendance_sweep():
+    """Every minute (beat): missed clock-ins and clock-outs, no-shows, auto punch-out, eating
+    period reminders and missed eating periods. Idempotent: each event is recorded once."""
+    from services.attendance_service import AttendanceService
+    return AttendanceService().sweep()

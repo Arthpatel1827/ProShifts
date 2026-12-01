@@ -75,3 +75,32 @@ def evaluate():
 @jwt_required()
 def my_week():
     return _run(lambda: svc.my_week(user_id=_me(), week_start=request.args.get("week_start")))
+
+
+# ── Attendance exceptions (milestone 3) ─────────────────────────────────────────
+from services.attendance_service import AttendanceService  # noqa: E402
+
+attendance = AttendanceService()
+
+
+@router.get("/exceptions")
+@jwt_required()
+def list_exceptions():
+    a = request.args
+    return _run(lambda: {"exceptions": attendance.list(
+        caller_user_id=_me(), location_id=_location(), status=a.get("status"), kind=a.get("kind"),
+        user_id=a.get("user_id", type=int), date_from=a.get("from"), date_to=a.get("to"))})
+
+
+@router.get("/exceptions/mine")
+@jwt_required()
+def my_exceptions():
+    return _run(lambda: {"exceptions": attendance.mine(user_id=_me())})
+
+
+@router.post("/exceptions/<int:exception_id>/status")
+@jwt_required()
+def set_exception_status(exception_id):
+    data = request.get_json(silent=True) or {}
+    return _run(lambda: attendance.resolve(caller_user_id=_me(), exception_id=exception_id,
+                                           status=data.get("status"), note=data.get("note")))
