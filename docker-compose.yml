@@ -98,7 +98,7 @@ services:
   # Runs the AI schedule generation and staffing prediction jobs.
   worker:
     <<: *backend
-    # -B also runs the every-minute timer for "publish later" and auto-schedule.
+    # -B also runs the every-minute timers: "publish later", auto-schedule and the attendance sweep.
     command: ["celery", "-A", "workers.celery_app:celery", "worker", "-B", "-s", "/tmp/celerybeat-schedule",
               "--loglevel=info", "--concurrency=2"]
     depends_on:

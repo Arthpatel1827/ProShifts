@@ -38,6 +38,9 @@ def _h(minutes):
     return round(minutes / 60, 2)
 
 
+# Only periods that ended this recently get the "timesheets to approve" alert.
+REMINDER_LOOKBACK_DAYS = 7
+
 class PayPeriodService:
 
     # ── Settings and period dates ────────────────────────────────────────────────
@@ -374,6 +377,12 @@ class PayPeriodService:
             done = {h.get("action") for h in hist}
             action = None
             if today > p.end_date and "ended_notified" not in done:
+                if (today - p.end_date).days > REMINDER_LOOKBACK_DAYS:
+                    # An old period (e.g. first sweep after install): mark it, don't alert.
+                    p.history = hist + [{"action": "ended_notified", "at": datetime.utcnow().isoformat(),
+                                         "skipped": "older than reminder window"}]
+                    db.session.commit()
+                    continue
                 action, title = "ended_notified", "Timesheets to approve"
                 body = f"The pay period {p.start_date:%b %d} – {p.end_date:%b %d} has ended. Review and approve timesheets, then close it."
             elif today == p.end_date and "closing_notified" not in done:

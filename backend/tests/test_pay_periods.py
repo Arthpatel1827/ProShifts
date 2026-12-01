@@ -182,3 +182,16 @@ def test_reminders_once_per_period(app, weekly):
         assert titles == ["Pay period ends today", "Timesheets to approve"]
         assert Notification.query.filter_by(user_id=w.staff_a, notif_type="pay_period").count() == 0
         assert PayPeriod.query.get(pid).status == "open"
+
+
+def test_no_reminder_flood_for_old_periods(app, weekly):
+    """First sweep after install: a period that ended weeks ago is marked, not announced."""
+    w = weekly
+    pid = period_id(app, w)
+    with app.app_context():
+        svc = PayPeriodService()
+        assert svc.reminders(datetime(2026, 11, 30, 12, tzinfo=UTC)) == []
+        assert svc.reminders(datetime(2026, 11, 30, 13, tzinfo=UTC)) == []
+        assert Notification.query.filter_by(user_id=w.manager_a, notif_type="pay_period").count() == 0
+        hist = PayPeriod.query.get(pid).history
+        assert any(h.get("action") == "ended_notified" and h.get("skipped") for h in hist)
