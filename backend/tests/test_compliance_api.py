@@ -108,15 +108,30 @@ def test_classification_update_audit_and_permissions(app, client, toronto):
     w = toronto
     eid = emp_id(app, w.staff_a, w.loc_a)
     h = w.headers(w.manager_a)
+    # An exemption needs the duties test confirmed, with the reason (pilot QA audit)
+    no_confirm = client.put(f"/compliance/classification/{eid}", json={"labor_classification": "manager_supervisor"},
+                            headers=h)
+    assert no_confirm.status_code == 400 and "supervisory or managerial" in no_confirm.get_json()["error"]
+    short = client.put(f"/compliance/classification/{eid}", json={"labor_classification": "manager_supervisor",
+                                                                  "duties_confirmed": True, "duties_basis": "manager"}, headers=h)
+    assert short.status_code == 400
     res = client.put(f"/compliance/classification/{eid}", json={
-        "labor_classification": "manager_supervisor", "daily_hours_agreement": 10, "is_student": False,
+        "labor_classification": "manager_supervisor", "duties_confirmed": True,
+        "duties_basis": "Runs the evening shift: schedules, approvals, cash-out; covers the line only when someone is sick.",
+        "daily_hours_agreement": 10, "is_student": False,
         "split_eating_agreement": True, "birth_date": "2001-04-05"}, headers=h)
     assert res.status_code == 200, res.get_json()
     body = res.get_json()
     assert body["labor_classification"] == "manager_supervisor" and body["daily_hours_agreement"] == 10.0
-    assert body["birth_date"] == "2001-04-05"
+    assert body["birth_date"] == "2001-04-05" and body["classification_confirmed"] is True
+    assert body["classification_confirmed_by"] == w.manager_a and body["classification_basis"].startswith("Runs the evening")
     with app.app_context():
         assert ComplianceAudit.query.filter_by(subject="classification", subject_id=eid).count() == 1
+    # Back to standard clears the confirmation
+    back = client.put(f"/compliance/classification/{eid}", json={"labor_classification": "standard"}, headers=h).get_json()
+    assert back["classification_confirmed"] is True and back["classification_basis"] is None
+    with app.app_context():
+        assert ComplianceAudit.query.filter_by(subject="classification", subject_id=eid).count() == 2
     for b in [{"labor_classification": "boss"}, {"daily_hours_agreement": 30}, {"weekly_hours_agreement": 40},
               {"birth_date": "soon"}]:
         assert client.put(f"/compliance/classification/{eid}", json=b, headers=h).status_code == 400

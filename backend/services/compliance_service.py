@@ -8,7 +8,7 @@ their own results. Every change is written to compliance_audit.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from extensions import db
@@ -23,6 +23,18 @@ from utils.roles import APPROVER_ROLES, MANAGER_ROLES
 WORKPLACE_TYPES = ("other", "factory", "logging")
 LEGACY_EATING_MINUTES = 30     # untyped breaks this long or longer are read as eating periods
 
+
+# The legal test each exemption rests on (O. Reg. 285/01), shown to whoever confirms it.
+DUTIES_TEST = {
+    "manager_supervisor": ("Exempt only if this person's work is supervisory or managerial in character, and any "
+                           "non-supervisory or non-managerial tasks are done only on an irregular or exceptional basis "
+                           "(O. Reg. 285/01 s. 4(1)(b), 8(b)). A title alone is not enough: a supervisor who regularly "
+                           "works the line, the cash or the floor does not qualify."),
+    "it_professional": ("Exempt only if this person is an information technology professional as defined in "
+                        "O. Reg. 285/01 s. 1: working on the investigation, analysis, design, development, implementation, "
+                        "operation or management of computer-based information systems, applying specialized knowledge "
+                        "and professional judgment (s. 4(3)(b), 8(l)). Help with a POS or tablet does not qualify."),
+}
 
 def _role(emp) -> str:
     return (emp.role.name if emp and emp.role else "").lower()
@@ -157,6 +169,8 @@ class ComplianceService:
             raise LookupError("Employee not found")
         if emp.user_id != caller_user_id:
             assert_can_view(caller_user_id, emp.location_id)
+            # Birth dates are personal: only the employee and owners/GMs/managers see them.
+            return self._class_dict(emp, show_birth_date=_role(_employment_at(caller_user_id, emp.location_id)) in APPROVER_ROLES)
         return self._class_dict(emp)
 
     def update_classification(self, *, caller_user_id, emp_id, data):
@@ -168,7 +182,21 @@ class ComplianceService:
         if "labor_classification" in data:
             if data["labor_classification"] not in CLASSIFICATIONS:
                 raise ValueError(f"labor_classification must be one of {', '.join(CLASSIFICATIONS)}")
-            emp.labor_classification = data["labor_classification"]
+            new_cls = data["labor_classification"]
+            if new_cls == "standard":
+                emp.classification_basis = None
+                emp.classification_confirmed_by = emp.classification_confirmed_at = None
+            elif new_cls != (emp.labor_classification or "standard") or data.get("duties_confirmed"):
+                # A title is not an exemption: the duties test must be confirmed, with the reason.
+                basis = (data.get("duties_basis") or "").strip()
+                if not data.get("duties_confirmed"):
+                    raise ValueError(DUTIES_TEST[new_cls] + " Tick the confirmation to save this exemption.")
+                if len(basis) < 20:
+                    raise ValueError("Describe what this person actually does (at least 20 characters) to save this exemption.")
+                emp.classification_basis = basis[:2000]
+                emp.classification_confirmed_by = caller_user_id
+                emp.classification_confirmed_at = datetime.now(timezone.utc)
+            emp.labor_classification = new_cls
         for flag in ("is_student", "split_eating_agreement", "short_rest_agreement", "overtime_eligible"):
             if flag in data:
                 emp.__setattr__(flag, bool(data[flag]))
@@ -191,23 +219,35 @@ class ComplianceService:
         return after
 
     @staticmethod
-    def _class_dict(emp):
+    def _class_dict(emp, show_birth_date=True):
         f = lambda v: float(v) if v is not None else None  # noqa: E731
+        bd = emp.user.birth_date if emp.user else None
+        cls = emp.labor_classification or "standard"
         return {"emp_id": emp.emp_id, "user_id": emp.user_id,
+                "classification_confirmed": cls == "standard" or emp.classification_confirmed_at is not None,
+                "classification_basis": emp.classification_basis,
+                "classification_confirmed_by": emp.classification_confirmed_by,
+                "classification_confirmed_at": emp.classification_confirmed_at.isoformat() if emp.classification_confirmed_at else None,
+                "duties_test": DUTIES_TEST.get(cls),
+                "is_minor": (None if bd is None else (date.today().year - bd.year
+                                                       - ((date.today().month, date.today().day) < (bd.month, bd.day))) < 18),
                 "labor_classification": emp.labor_classification or "standard",
                 "is_student": bool(emp.is_student), "overtime_eligible": bool(emp.overtime_eligible),
                 "daily_hours_agreement": f(emp.daily_hours_agreement),
                 "weekly_hours_agreement": f(emp.weekly_hours_agreement),
                 "split_eating_agreement": bool(emp.split_eating_agreement),
                 "short_rest_agreement": bool(emp.short_rest_agreement),
-                "birth_date": emp.user.birth_date.isoformat() if emp.user and emp.user.birth_date else None}
+                "birth_date": (bd.isoformat() if bd else None) if show_birth_date else None}
 
     # ── Facts from the database ──────────────────────────────────────────────────
     @staticmethod
     def employee_facts(emp) -> EmployeeFacts:
         f = lambda v: float(v) if v is not None else None  # noqa: E731
+        claimed = emp.labor_classification or "standard"
+        confirmed = claimed == "standard" or emp.classification_confirmed_at is not None
         return EmployeeFacts(
-            user_id=emp.user_id, classification=emp.labor_classification or "standard",
+            user_id=emp.user_id, classification=claimed if confirmed else "standard",
+            unconfirmed_classification=None if confirmed else claimed,
             overtime_eligible=bool(emp.overtime_eligible), is_student=bool(emp.is_student),
             birth_date=emp.user.birth_date if emp.user else None, hourly_rate=emp.hourly_rate,
             daily_hours_agreement=f(emp.daily_hours_agreement), weekly_hours_agreement=f(emp.weekly_hours_agreement),

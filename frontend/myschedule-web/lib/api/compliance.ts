@@ -41,6 +41,17 @@ export type Classification = {
     split_eating_agreement: boolean;
     short_rest_agreement: boolean;
     birth_date: string | null;
+    /** Exempt classifications count only once someone confirms the duties test. */
+    classification_confirmed: boolean;
+    classification_basis: string | null;
+    classification_confirmed_by: number | null;
+    classification_confirmed_at: string | null;
+    /** The legal test for the current classification (null for standard). */
+    duties_test: string | null;
+    /** Shown instead of the birth date to supervisors. */
+    is_minor: boolean | null;
+    duties_confirmed?: boolean;
+    duties_basis?: string;
 };
 
 export type AttendanceException = {

@@ -1,7 +1,8 @@
 # rules/jurisdictions/ontario.py
 """Ontario (CA-ON). The only place Ontario's numbers live.
 
-Every value is checked against the official source named beside it (read Dec 1, 2026);
+Every value is checked against the official source named beside it (read Dec 1, 2026; re-audited
+Dec 2, 2026);
 docs/rules-engine/ONTARIO_RULES.md has the full table. A new minimum wage or a changed rule is
 a NEW version appended to VERSIONS with its effective date: old versions stay, so a past pay
 period is always evaluated against the rules in force then.
@@ -28,8 +29,11 @@ SOURCES = {
     "ON.REST.BETWEEN": Source("ESA s. 18(3): 8 hours free between shifts, unless the shifts total 13 hours or less, or by agreement", GUIDE_HOURS),
     "ON.REST.WEEKLY": Source("ESA s. 18(4): 24 consecutive hours free each work week, or 48 in every two work weeks", GUIDE_HOURS),
     "ON.EAT.PERIOD": Source("ESA s. 20: a 30-minute eating period so no more than 5 consecutive hours are worked without one", GUIDE_HOURS),
-    "ON.PAY.MIN_WAGE": Source("ESA s. 23; O. Reg. 285/01 s. 5: minimum wage", GUIDE_MW),
-    "ON.PAY.STUDENT_HOURS": Source("O. Reg. 285/01 s. 5: student rate for students under 18 working 28 hours a week or less in a school week, or during a school holiday", GUIDE_MW),
+    "ON.PAY.MIN_WAGE": Source("ESA s. 23 and s. 23.1: minimum wage rates", GUIDE_MW),
+    "ON.PAY.STUDENT_HOURS": Source("ESA s. 23.1(1): student rate for students under 18 whose weekly hours do not exceed 28, or who work during a school holiday", GUIDE_MW),
+    "ON.PAY.STUDENT_AGE": Source("ESA s. 23.1(1): the student rate is for students under 18 years of age", GUIDE_MW),
+    "ON.CLASS.REVIEW": Source("O. Reg. 285/01 s. 4(1)(b), 8(b): exempt only if the work is supervisory or managerial in character "
+                              "and other tasks are irregular or exceptional; s. 4(3)(b), 8(l): IT professionals as defined in s. 1", REG_285),
     "ON.PAY.THREE_HOUR": Source("ESA s. 21.2: three hours' pay when required to report and working less than three hours", GUIDE_MW),
     "ON.AGE.MINIMUM": Source("OHSA, R.R.O. 1990, Reg. 851, s. 4(1): minimum working age", MIN_AGE),
 }

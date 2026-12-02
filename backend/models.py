@@ -67,7 +67,8 @@ class AppUser(db.Model):
     birth_date    = db.Column(Date, nullable=True)
 
     documents         = db.relationship("UserDocument",    back_populates="user", cascade="all, delete-orphan")
-    employments       = db.relationship("Employment",      back_populates="user", cascade="all, delete-orphan")
+    employments       = db.relationship("Employment",      back_populates="user", cascade="all, delete-orphan",
+                                        foreign_keys="Employment.user_id")
     shift_assignments = db.relationship(
         "ShiftAssignment",
         back_populates="user",
@@ -145,8 +146,12 @@ class Employment(db.Model):
     weekly_hours_agreement = db.Column(db.Numeric(5, 1), nullable=True)    # ESA s. 17(3)
     split_eating_agreement = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 20(2)
     short_rest_agreement   = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 18(3)
+    # An exempt classification counts only once a manager confirms the duties (O. Reg. 285/01 s. 4, 8)
+    classification_basis        = db.Column(Text, nullable=True)
+    classification_confirmed_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    classification_confirmed_at = db.Column(DateTime(timezone=True), nullable=True)
 
-    user     = db.relationship("AppUser",  back_populates="employments")
+    user     = db.relationship("AppUser",  back_populates="employments", foreign_keys=[user_id])
     company  = db.relationship("Company",  back_populates="employments")
     location = db.relationship("Location", back_populates="employments")
     role     = db.relationship("Role",     back_populates="employments")

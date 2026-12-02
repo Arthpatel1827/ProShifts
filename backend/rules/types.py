@@ -51,6 +51,9 @@ class EmployeeFacts:
     weekly_hours_agreement: Optional[float] = None   # agreed max hours in a week (ESA s. 17(3))
     split_eating_agreement: bool = False             # two eating periods totalling 30 (ESA s. 20(2))
     short_rest_agreement: bool = False               # under 8 hours between shifts (ESA s. 18(3))
+    # An exempt classification someone chose but nobody has confirmed against the duties test.
+    # `classification` is then "standard" (the law's default) and this holds what was claimed.
+    unconfirmed_classification: Optional[str] = None
 
 
 @dataclass(frozen=True)

@@ -125,10 +125,35 @@ def test_it_professionals_are_exempt_from_eating_periods_too():
     assert codes(run(week, employee=emp(classification="it_professional"))) == []
 
 
-def test_not_overtime_eligible_flag_is_respected():
-    week = [shift(day(i), 8, 18, meal_at=12) for i in range(5)]
+def test_overtime_switch_off_without_exemption_is_flagged_not_obeyed():
+    """Pilot QA audit: only a confirmed exemption removes Ontario overtime (O. Reg. 285/01 s. 8).
+    An "overtime eligible" switch turned off for a standard employee is flagged, and overtime is
+    still calculated."""
+    week = [shift(day(i), 8, 18, meal_at=13) for i in range(5)]
     res = run(week, employee=emp(overtime_eligible=False, daily_hours_agreement=10))
-    assert res.overtime_minutes == 0 and res.overtime_exempt_reason == "not overtime-eligible"
+    assert res.overtime_minutes == 210 and res.overtime_exempt_reason is None
+    review = [f for f in res.findings if f.code == "ON.CLASS.REVIEW"]
+    assert len(review) == 1 and review[0].facts["switch"] == "overtime_eligible"
+
+
+def test_unconfirmed_exemption_is_treated_as_standard_and_flagged():
+    week = [shift(day(i), 8, 18, meal_at=13) for i in range(5)]
+    res = run(week, employee=emp(classification="standard", unconfirmed_classification="manager_supervisor",
+                                 daily_hours_agreement=10))
+    assert res.overtime_minutes == 210
+    assert [f.facts["claimed"] for f in res.findings if f.code == "ON.CLASS.REVIEW"] == ["manager_supervisor"]
+
+
+def test_student_rate_needs_a_birth_date_and_age_under_18_on_the_day():
+    from datetime import date as _d
+    from decimal import Decimal as D
+    week = [shift(day(0), 9, 13)]
+    no_bd = run(week, employee=emp(is_student=True, hourly_rate=D("16.90")))
+    assert {"ON.PAY.STUDENT_AGE", "ON.PAY.MIN_WAGE"} <= set(codes(no_bd))
+    minor = run(week, employee=emp(is_student=True, hourly_rate=D("16.90"), birth_date=_d(2010, 1, 1)))
+    assert "ON.PAY.MIN_WAGE" not in codes(minor) and "ON.PAY.STUDENT_AGE" not in codes(minor)
+    adult = run(week, employee=emp(is_student=True, hourly_rate=D("16.90"), birth_date=_d(2000, 1, 1)))
+    assert "ON.PAY.MIN_WAGE" in codes(adult)
 
 
 def test_daily_limit_and_agreement():

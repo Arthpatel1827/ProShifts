@@ -166,10 +166,11 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
 
     # Overtime: hours worked over the threshold, taken from the last hours worked -------------
     threshold = rs.overtime_threshold_hours * 60
-    ot_applies = employee.overtime_eligible and rs.applies("ON.OT.WEEKLY", cls)
+    # Overtime follows the law, not a switch: only a confirmed exemption removes it. An
+    # "overtime eligible" switch turned off without one is flagged below, never obeyed silently.
+    ot_applies = rs.applies("ON.OT.WEEKLY", cls)
     if not ot_applies:
-        res.overtime_exempt_reason = ("not overtime-eligible" if not employee.overtime_eligible
-                                      else f"{cls.replace('_', ' ')} (O. Reg. 285/01 s. 8)")
+        res.overtime_exempt_reason = f"{cls.replace('_', ' ')} (O. Reg. 285/01 s. 8)"
     running = 0.0
     for s, e, eid in sorted(week_spans):
         m = _minutes(s, e)
@@ -185,6 +186,17 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
             f"{rs.overtime_threshold_hours:g} are paid at {rs.overtime_multiplier} times the regular rate.",
             local(hi - timedelta(seconds=1)), res.overtime_by_entry.keys(),
             worked_hours=round(res.worked_minutes / 60, 2), overtime_hours=round(res.overtime_minutes / 60, 2))
+
+    # Classification checks ------------------------------------------------------------------
+    if employee.unconfirmed_classification:
+        add("ON.CLASS.REVIEW", "warning", "Exemption not confirmed",
+            f"Marked {employee.unconfirmed_classification.replace('_', ' ')}, but nobody has confirmed the duties "
+            f"meet the legal test. Until a manager confirms it, the full hours, rest and overtime rules apply.",
+            local(lo), claimed=employee.unconfirmed_classification)
+    if not employee.overtime_eligible and cls == "standard":
+        add("ON.CLASS.REVIEW", "warning", "Overtime switched off without an exemption",
+            "This employee's overtime switch is off, but no confirmed exemption is recorded. Ontario overtime "
+            "still applies and is calculated here.", local(lo), switch="overtime_eligible")
 
     # ESA days: daily limit + daily rest -------------------------------------------------------
     daily_limit = max(rs.daily_limit_hours, policy.regular_workday_hours or 0,
@@ -269,15 +281,23 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
                     local(e.start), [e.entry_id], longest_run_hours=round(worst / 60, 2))
 
     # Minimum wage --------------------------------------------------------------------------------
-    student = employee.is_student and (employee.birth_date is None
-                                       or _age_on(employee.birth_date, week_start) < 18)
+    # The student rate needs proof of age: under 18 on the day worked (ESA s. 23.1(1)). A student
+    # with no birth date on file is held to the general rate and flagged.
+    student_any = False
     flagged_rates = set()
+    if employee.is_student and employee.birth_date is None and in_week:
+        add("ON.PAY.STUDENT_AGE", "warning", "Student rate needs a birth date",
+            "Marked as a student, but no birth date is on file. The student minimum wage applies only under 18, "
+            "so the general minimum wage is used until a birth date is added.", local(lo))
     for e in in_week:
         rate = e.hourly_rate if e.hourly_rate is not None else employee.hourly_rate
         if rate is None:
             continue
         day = e.start.astimezone(tz).date()
         drs = get_ruleset(policy.jurisdiction, day)
+        student = (employee.is_student and employee.birth_date is not None
+                   and _age_on(employee.birth_date, day) < 18)
+        student_any = student_any or student
         floor = drs.student_min_wage if student else drs.general_min_wage
         if rate < floor and (rate, floor) not in flagged_rates:
             flagged_rates.add((rate, floor))
@@ -285,7 +305,7 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
                 f"${rate} an hour is below the {'student' if student else 'general'} minimum wage of "
                 f"${floor} in force on {day.isoformat()}.", day.isoformat(), [e.entry_id],
                 rate=str(rate), minimum=str(floor))
-    if student and res.worked_minutes > rs.student_max_weekly_hours * 60:
+    if student_any and res.worked_minutes > rs.student_max_weekly_hours * 60:
         rate = employee.hourly_rate
         if rate is not None and rate < rs.general_min_wage:
             add("ON.PAY.STUDENT_HOURS", "warning", "Student rate may not apply this week",
@@ -326,7 +346,7 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
                 break
 
     # Projected overtime (warnings from what is still scheduled) ---------------------------------------
-    if planned and rs.applies("ON.OT.PROJECTED", cls) and employee.overtime_eligible:
+    if planned and rs.applies("ON.OT.PROJECTED", cls):
         ahead = sum(max(_minutes(max(p.start, lo), min(p.end, hi)) - p.break_minutes, 0) for p in planned)
         projected = res.worked_minutes + ahead
         if projected > threshold and res.worked_minutes <= threshold:

@@ -299,6 +299,12 @@ const CLASSES = {
     it_professional: "IT professional (no overtime, hours limits or eating periods)",
 } as const;
 
+// The legal test behind each exemption (O. Reg. 285/01). The server enforces it; this is the wording shown.
+const DUTIES_TEST: Record<"manager_supervisor" | "it_professional", string> = {
+    manager_supervisor: "Exempt only if this person's work is supervisory or managerial, and other tasks (cooking, serving, cash) happen only now and then, not as a regular part of the job (O. Reg. 285/01 s. 4(1)(b), 8(b)). A title alone is not enough.",
+    it_professional: "Exempt only if this person is an information technology professional as defined in O. Reg. 285/01 s. 1, working on computer-based information systems with specialized knowledge and professional judgment. Helping with the POS or tablets does not qualify.",
+};
+
 function ClassificationDialog({ row, onClose }: { row: HoursRow; onClose: () => void }) {
     const { location } = useManager();
     const toast = useToast();
@@ -322,6 +328,9 @@ function ClassificationForm({ initial, onSaved }: { initial: Classification; onS
     const [error, setError] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
     const set = <K extends keyof Classification>(k: K, val: Classification[K]) => setV((s) => ({ ...s, [k]: val }));
+    // An exemption needs its duties confirmed when it's new, or when an old one was never confirmed.
+    const needsConfirm = v.labor_classification !== "standard"
+        && (v.labor_classification !== initial.labor_classification || !initial.classification_confirmed);
     async function save() {
         setBusy(true);
         setError(null);
@@ -337,17 +346,40 @@ function ClassificationForm({ initial, onSaved }: { initial: Classification; onS
     return (
         <div className="space-y-3">
             <Field label="Classification" htmlFor="cls">
-                <Select id="cls" value={v.labor_classification} onChange={(e) => set("labor_classification", e.target.value as Classification["labor_classification"])}>
+                <Select id="cls" value={v.labor_classification} onChange={(e) => {
+                    const next = e.target.value as Classification["labor_classification"];
+                    setV((s) => ({ ...s, labor_classification: next, duties_confirmed: false,
+                                   duties_basis: next === initial.labor_classification ? initial.classification_basis ?? "" : "" }));
+                }}>
                     {Object.entries(CLASSES).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
                 </Select>
             </Field>
+            {v.labor_classification !== "standard" && (
+                <div className="space-y-2 rounded-md border border-border bg-muted/40 p-3 text-sm">
+                    <p className="font-medium">{DUTIES_TEST[v.labor_classification]}</p>
+                    {needsConfirm ? (
+                        <>
+                            <Field label="What does this person actually do? (recorded with your name)" htmlFor="basis">
+                                <textarea id="basis" rows={3} className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+                                          value={v.duties_basis ?? ""} onChange={(e) => set("duties_basis", e.target.value)}
+                                          placeholder="e.g. Runs the evening shift: schedules, approvals, cash-out. Covers the line only when someone is sick." />
+                            </Field>
+                            <label className="flex items-start gap-2"><input type="checkbox" className="mt-0.5 size-4 accent-[var(--color-primary)]" checked={!!v.duties_confirmed} onChange={(e) => set("duties_confirmed", e.target.checked)} />
+                                <span>I confirm this person&rsquo;s duties meet this test. Until confirmed, the full hours, rest and overtime rules apply.</span></label>
+                        </>
+                    ) : (
+                        <p className="text-muted-foreground">Confirmed{initial.classification_confirmed_at ? ` on ${initial.classification_confirmed_at.slice(0, 10)}` : ""}: {initial.classification_basis}</p>
+                    )}
+                </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
                 <Field label="Agreed daily hours (over 8)" htmlFor="dha"><Input id="dha" type="number" min={8} max={24} step={0.5} value={v.daily_hours_agreement ?? ""} onChange={(e) => set("daily_hours_agreement", e.target.value ? Number(e.target.value) : null)} /></Field>
                 <Field label="Agreed weekly hours (over 48)" htmlFor="wha"><Input id="wha" type="number" min={48} max={168} value={v.weekly_hours_agreement ?? ""} onChange={(e) => set("weekly_hours_agreement", e.target.value ? Number(e.target.value) : null)} /></Field>
             </div>
             <Field label="Birth date (minimum age and student rate checks)" htmlFor="bd"><Input id="bd" type="date" value={v.birth_date ?? ""} onChange={(e) => set("birth_date", e.target.value || null)} /></Field>
             {([["is_student", "Student (student minimum wage may apply)"], ["split_eating_agreement", "Agreed to split the eating period into two"],
-               ["short_rest_agreement", "Agreed to less than 8 hours between shifts"], ["overtime_eligible", "Overtime-eligible"]] as const).map(([k, label]) => (
+               ["short_rest_agreement", "Agreed to less than 8 hours between shifts"],
+               ["overtime_eligible", "Overtime switch (Ontario overtime still applies unless an exemption is confirmed)"]] as const).map(([k, label]) => (
                 <label key={k} className="flex items-center gap-2 text-sm"><input type="checkbox" className="size-4 accent-[var(--color-primary)]" checked={v[k]} onChange={(e) => set(k, e.target.checked)} />{label}</label>
             ))}
             <FormError message={error} />
