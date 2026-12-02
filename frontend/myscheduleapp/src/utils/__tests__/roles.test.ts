@@ -51,3 +51,13 @@ test('works with an older server that sends no levels', () => {
                                    employees: g.employees.map(({ level, ...p }) => p) }));
     assert.deepEqual(eligibleFor(old[1], old).map(e => e.person.name), ['Sol', 'Mia']);
 });
+
+test('who starts on the admin dashboard and sees attendance review (pilot QA)', () => {
+    // RootNavigator: roleLevel >= MANAGER. General Managers were sent to the employee home before.
+    const admin = (r: string) => roleLevel(r) >= MANAGER;
+    assert.equal(admin('Owner'), true);
+    assert.equal(admin('General Manager'), true);
+    assert.equal(admin('manager'), true);
+    assert.equal(admin('Supervisor'), false);
+    assert.equal(admin('Cook'), false);
+});
