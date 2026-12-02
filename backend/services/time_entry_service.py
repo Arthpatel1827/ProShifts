@@ -6,7 +6,7 @@ from typing import Optional, List, Dict, Any
 
 from extensions import db
 from utils import timezones as tzu
-from models import TimeEntry, BreakEntry, Shift, ShiftAssignment, Company, Employment, TimeEntryAudit
+from models import TimeEntry, BreakEntry, Shift, ShiftAssignment, Company, Employment, Location, TimeEntryAudit
 from utils.roles import APPROVER_ROLES, MANAGER_ROLES, OWNER_ROLES
 
 from services.attendance_service import AttendanceService, policy as attendance_policy  # noqa: E402
@@ -450,6 +450,10 @@ class TimeEntryService:
             if bs < new_in or (new_out and (be or bs) > new_out):
                 raise ValueError("A break would fall outside the corrected times; fix the break first")
         self._assert_no_entry_overlap(entry, new_in, new_out)
+        from services.attendance_service import entry_location
+        from services.pay_period_service import PayPeriodService
+        if PayPeriodService.closed_at(entry_location(entry), new_in):
+            raise ValueError("The new time falls in a closed pay period. An owner must reopen that period first.")
 
         changed = False
         if clock_in and new_in != tzu.as_aware_utc(entry.clock_in):
@@ -601,15 +605,19 @@ class TimeEntryService:
 
     def _finish_correction(self, entry, manager_user_id):
         """Recompute totals the same way clock-out does, stamp who corrected it, save."""
+        from services.attendance_service import entry_location
+        from services.pay_period_service import PayPeriodService
         if entry.clock_out:
             worked = int((tzu.as_aware_utc(entry.clock_out) - tzu.as_aware_utc(entry.clock_in)).total_seconds() // 60)
-            emp = Employment.query.filter_by(user_id=entry.user_id).first()
-            paid = emp.company.paid_break if emp and emp.company else False
+            loc = Location.query.get(entry_location(entry)) if entry_location(entry) else None
+            company = Company.query.get(loc.comp_id) if loc else None
+            paid = company.paid_break if company else False
             if not paid:
                 worked = max(worked - sum(b.duration_minutes or 0 for b in entry.breaks), 0)
             entry.total_minutes = worked
         entry.corrected_at = datetime.utcnow()
         entry.corrected_by = manager_user_id
+        PayPeriodService.withdraw_approval(entry, manager_user_id, "time corrected after approval")
         db.session.commit()
         import logging
         logging.getLogger("proshifts.audit").info("time entry %s corrected by user %s", entry.entry_id, manager_user_id)

@@ -18,7 +18,7 @@ import io
 from datetime import date, datetime, timedelta
 
 from extensions import db
-from models import (AttendanceException, Employment, LaborPolicy, PayPeriod, Shift, ShiftAssignment, TimeEntry,
+from models import (AttendanceException, Employment, LaborPolicy, Location, PayPeriod, Shift, ShiftAssignment, TimeEntry,
                     TimeEntryAudit, TimesheetApproval)
 from rules.engine import work_spans, work_week_start
 from services.compliance_service import ComplianceService, _employment_at, _role
@@ -32,6 +32,25 @@ compliance = ComplianceService()
 def _can(user_id, location_id, roles, what):
     if _role(_employment_at(user_id, location_id)) not in roles:
         raise PermissionError(what)
+
+
+def _same_company_employment(user_id, location_id):
+    """The employee's job at this store, else their job at another store of the SAME company
+    (loans between stores). Never a job at another company: that would leak their name, email
+    and pay rate across tenants."""
+    emp = _employment_at(user_id, location_id)
+    if emp:
+        return emp
+    loc = Location.query.get(location_id)
+    if not loc:
+        return None
+    return (Employment.query.filter_by(user_id=user_id, comp_id=loc.comp_id)
+            .order_by(Employment.status != "active", Employment.emp_id).first())
+
+
+def _require_employee(user_id, location_id):
+    if _same_company_employment(user_id, location_id) is None:
+        raise LookupError("Employee not found at this company")
 
 
 def _h(minutes):
@@ -146,8 +165,7 @@ class PayPeriodService:
         tz = tzu.location_tz_by_id(loc)
         lo, _ = tzu.day_bounds(tz, p.start_date)
         _, hi = tzu.day_bounds(tz, p.end_date)
-        emp = (_employment_at(user_id, loc)
-               or Employment.query.filter_by(user_id=user_id, status="active").order_by(Employment.emp_id).first())
+        emp = _same_company_employment(user_id, loc)
         entries = self._store_entries_q(loc, lo, hi, user_id).all()
         entry_ids = {t.entry_id for t in entries}
 
@@ -254,6 +272,7 @@ class PayPeriodService:
         p = self._period(period_id)
         if user_id != caller_user_id:
             _can(caller_user_id, p.location_id, MANAGER_ROLES, "Supervisor or above at this store required")
+            _require_employee(user_id, p.location_id)
         elif not Employment.query.filter_by(user_id=user_id, location_id=p.location_id).first():
             raise PermissionError("Not an employee at this store")
         return {"period": self._period_dict(p), "timesheet": self.build_timesheet(p, user_id)}
@@ -277,6 +296,7 @@ class PayPeriodService:
             raise ValueError("This pay period is closed")
         if user_id == caller_user_id and _role(_employment_at(caller_user_id, p.location_id)) not in OWNER_ROLES:
             raise PermissionError("You can't approve your own timesheet; ask an owner")
+        _require_employee(user_id, p.location_id)
         sheet = self.build_timesheet(p, user_id)
         if sheet["missing_punches"]:
             raise ValueError("This timesheet has a punch with no clock-out. Correct it before approving.")
@@ -293,6 +313,7 @@ class PayPeriodService:
         _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
         if p.status == "closed":
             raise ValueError("This pay period is closed; reopen it first")
+        _require_employee(user_id, p.location_id)
         TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).delete()
         db.session.commit()
         return self.build_timesheet(p, user_id)
@@ -355,22 +376,54 @@ class PayPeriodService:
 
     # ── Guards and reminders ─────────────────────────────────────────────────────
     @staticmethod
+    def closed_at(location_id, when) -> bool:
+        """True when the moment `when` falls on a day of a closed pay period of this store."""
+        if not location_id or when is None:
+            return False
+        d = tzu.as_aware_utc(when).astimezone(tzu.location_tz_by_id(location_id)).date()
+        return PayPeriod.query.filter(PayPeriod.location_id == location_id, PayPeriod.status == "closed",
+                                      PayPeriod.start_date <= d, PayPeriod.end_date >= d).first() is not None
+
+    @staticmethod
     def is_locked(entry: TimeEntry) -> bool:
         """True when the entry falls in a closed pay period of its store."""
+        from services.attendance_service import entry_location
+        return PayPeriodService.closed_at(entry_location(entry), entry.clock_in)
+
+    @staticmethod
+    def withdraw_approval(entry: TimeEntry, by_user_id, why):
+        """A correction to time in an approved (not yet closed) timesheet withdraws that approval,
+        so the numbers a manager signed off are never silently different from the record. The
+        frozen snapshot is dropped with it; the period history keeps who, when and why."""
         from services.attendance_service import entry_location
         loc = entry_location(entry)
         if not loc:
             return False
         d = tzu.as_aware_utc(entry.clock_in).astimezone(tzu.location_tz_by_id(loc)).date()
-        return PayPeriod.query.filter(PayPeriod.location_id == loc, PayPeriod.status == "closed",
-                                      PayPeriod.start_date <= d, PayPeriod.end_date >= d).first() is not None
+        p = PayPeriod.query.filter(PayPeriod.location_id == loc, PayPeriod.status == "open",
+                                   PayPeriod.start_date <= d, PayPeriod.end_date >= d).first()
+        if not p:
+            return False
+        row = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=entry.user_id).first()
+        if not row:
+            return False
+        db.session.delete(row)
+        p.history = (p.history or []) + [{"action": "approval_withdrawn", "user_id": entry.user_id, "by": by_user_id,
+                                          "entry_id": entry.entry_id, "reason": why,
+                                          "at": datetime.utcnow().isoformat()}]
+        return True
 
     def reminders(self, now=None):
         """Once per period: the day before it ends, and once it has ended with timesheets waiting.
         Called from the attendance sweep (every minute); idempotent through the period's history."""
         from services.attendance_service import notif
         sent = []
-        for p in PayPeriod.query.filter_by(status="open").all():
+        for (pid,) in db.session.query(PayPeriod.period_id).filter_by(status="open").all():
+            # Lock the row: a second sweep running at the same time skips it instead of sending twice.
+            p = (PayPeriod.query.filter_by(period_id=pid, status="open")
+                 .with_for_update(skip_locked=True).first())
+            if p is None:
+                continue
             tz = tzu.location_tz_by_id(p.location_id)
             today = (tzu.as_aware_utc(now).astimezone(tz).date() if now else tzu.local_today(tz))
             hist = p.history or []
@@ -397,6 +450,7 @@ class PayPeriodService:
                     notif.create(user_id=e.user_id, notif_type="pay_period", title=title, body=body,
                                  data={"period_id": p.period_id, "location_id": p.location_id})
             sent.append((action, p.period_id))
+        db.session.commit()   # release any row locks still held
         return sent
 
     @staticmethod
