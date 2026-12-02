@@ -374,9 +374,12 @@ class AttendanceService:
     def _break_check(self, t, now, loc_id, pol, tz):
         if not loc_id:
             return []
-        emp = Employment.query.filter_by(user_id=t.user_id, status="active").order_by(Employment.emp_id).first()
-        if emp and (emp.labor_classification or "standard") == "it_professional":
-            return []
+        emp = (Employment.query.filter_by(user_id=t.user_id, location_id=loc_id, status="active").first()
+               or Employment.query.filter_by(user_id=t.user_id, comp_id=Location.query.get(loc_id).comp_id,
+                                             status="active").order_by(Employment.emp_id).first())
+        if (emp and (emp.labor_classification or "standard") == "it_professional"
+                and emp.classification_confirmed_at is not None):
+            return []          # confirmed IT professionals are outside Part VII (O. Reg. 285/01 s. 4(3)(b))
         if any(b.break_end is None for b in t.breaks):
             return []
         run_start = tzu.as_aware_utc(t.clock_in)
@@ -397,11 +400,10 @@ class AttendanceService:
             return [("missed_break", t.user_id)] if r else []
         if pol["break_reminder_minutes"] and run >= 300 - pol["break_reminder_minutes"]:
             # A reminder is a notification only, not an exception; the dedupe row is kept private.
+            # Claim the reminder first (unique dedupe key), then notify: two sweeps running at once
+            # can't both send it.
             reminder_key = f"break_reminder:{key}"
             if not AttendanceException.query.filter_by(dedupe_key=reminder_key).first():
-                notif.create(user_id=t.user_id, notif_type="break_reminder", title="Eating period coming up",
-                             body=f"Take a 30-minute eating period by {tzu.format_local_time(due, tz)}.",
-                             data={"entry_id": t.entry_id})
                 row = AttendanceException(comp_id=Location.query.get(loc_id).comp_id,
                                           location_id=loc_id, user_id=t.user_id, entry_id=t.entry_id,
                                           kind="break_reminder", severity="info", occurred_on=now.astimezone(tz).date(),
@@ -412,6 +414,10 @@ class AttendanceService:
                     db.session.commit()
                 except IntegrityError:
                     db.session.rollback()
+                    return []
+                notif.create(user_id=t.user_id, notif_type="break_reminder", title="Eating period coming up",
+                             body=f"Take a 30-minute eating period by {tzu.format_local_time(due, tz)}.",
+                             data={"entry_id": t.entry_id})
                 return [("break_reminder", t.user_id)]
         return []
 

@@ -1,5 +1,25 @@
 # workers/tasks.py
+import logging
+import os
+import time
+
+import extensions
 from extensions import celery
+
+log = logging.getLogger(__name__)
+
+# The every-minute jobs touch this file when they finish. docker-compose's worker healthcheck
+# reads its age: no touch for a few minutes means the worker or its beat timer is stuck.
+HEARTBEAT_FILE = os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/proshifts-worker-heartbeat")
+SWEEP_LOCK = "proshifts:lock:attendance-sweep"
+
+
+def _heartbeat():
+    try:
+        with open(HEARTBEAT_FILE, "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        log.warning("could not write the worker heartbeat file %s", HEARTBEAT_FILE)
 
 # AI schedule generation is no longer a background job that saves shifts: the
 # AI Schedule Copilot (POST /ai/schedule/generate) returns validated recommendations
@@ -37,7 +57,9 @@ def run_scheduled_publishing():
     """Every minute (beat): publish weeks whose "publish later" time came, and run
     auto-schedule for locations that turned it on. Safe to run on several workers."""
     from services.auto_publish_service import AutoPublishService
-    return AutoPublishService().run_due()
+    result = AutoPublishService().run_due()
+    _heartbeat()
+    return result
 
 
 @celery.task(name="workers.tasks.run_attendance_sweep")
@@ -45,4 +67,25 @@ def run_attendance_sweep():
     """Every minute (beat): missed clock-ins and clock-outs, no-shows, auto punch-out, eating
     period reminders and missed eating periods. Idempotent: each event is recorded once."""
     from services.attendance_service import AttendanceService
-    return AttendanceService().sweep()
+    # One sweep at a time: if the last one is still running (slow database, many stores), skip this
+    # minute. The database dedupe keys already stop duplicates; this just avoids wasted work.
+    client = getattr(extensions, "redis_client", None)
+    locked = False
+    if client is not None:
+        try:
+            if not client.set(SWEEP_LOCK, "1", nx=True, ex=300):
+                log.info("attendance sweep skipped: the previous one is still running")
+                return []
+            locked = True
+        except Exception:
+            log.warning("attendance sweep: Redis lock unavailable, running without it")
+    try:
+        result = AttendanceService().sweep()
+    finally:
+        if locked:
+            try:
+                client.delete(SWEEP_LOCK)
+            except Exception:
+                pass
+    _heartbeat()
+    return result

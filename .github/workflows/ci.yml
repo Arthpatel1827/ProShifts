@@ -75,6 +75,26 @@ jobs:
       - run: npx next typegen && npx tsc --noEmit
       - run: npm run build
 
+  mobile:
+    name: Mobile types, unit tests and bundle
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend/myscheduleapp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # The app's package-lock.json is git-ignored, so this is npm install, not npm ci.
+      - run: npm install --no-audit --no-fund
+      - run: npx tsc --noEmit
+      - run: npm run test:unit
+      - name: Android and iOS JavaScript bundles build
+        run: |
+          npx expo export --platform android --output-dir /tmp/expo-android
+          npx expo export --platform ios --output-dir /tmp/expo-ios
+
   docker:
     name: Docker images build
     runs-on: ubuntu-latest

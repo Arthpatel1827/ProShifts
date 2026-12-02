@@ -106,6 +106,14 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
+    # Healthy while the every-minute jobs keep finishing: each one touches a heartbeat file
+    # (workers/tasks.py). No touch for 3 minutes = the worker or its beat timer is stuck.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,sys,time; p='/tmp/proshifts-worker-heartbeat'; sys.exit(0 if os.path.exists(p) and time.time() - os.path.getmtime(p) < 180 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
 
   web:
     build:

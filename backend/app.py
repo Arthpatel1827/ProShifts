@@ -205,6 +205,15 @@ def create_app():
             return err  # e.g. RequestRedirect (308 to the trailing-slash URL) must keep its Location
         return jsonify({"error": err.description or err.name}), err.code
 
+    import redis as _redis
+
+    @app.errorhandler(_redis.exceptions.ConnectionError)
+    def handle_redis_down(err):
+        # Sign-in checks (revoked tokens) need Redis. Still refuse while it's down, but say so
+        # plainly with 503 so the apps show "try again" instead of "something went wrong".
+        app.logger.error("Redis unavailable: %s", err)
+        return jsonify({"error": "ProShifts is briefly unavailable. Try again in a minute."}), 503
+
     @app.errorhandler(Exception)
     def handle_unexpected_error(err):
         app.logger.exception("Unhandled error")
