@@ -28,7 +28,7 @@ week in progress is heading for it; **info** = a calculation (overtime hours, to
 
 | Code | Rule | Source | Applies to | Calculation | Severity |
 | --- | --- | --- | --- | --- | --- |
-| `ON.OT.WEEKLY` | Overtime after 44 hours worked in a work week, at 1.5 times the regular rate; each overtime hour at the rate of the work done in that hour | ESA s. 22(1); guide "Overtime pay" | Everyone except a **confirmed** `manager_supervisor` or `it_professional` (O. Reg. 285/01 s. 8(b), 8(l)). The old "overtime eligible" switch no longer removes overtime: turned off without an exemption it is flagged (`ON.CLASS.REVIEW`) | Hours actually worked (eating periods excluded, paid rest breaks at the workplace included, O. Reg. 285/01 s. 1.1) per work week; hours above 44 are overtime, taken from the last hours worked | info |
+| `ON.OT.WEEKLY` | Overtime after 44 hours worked in a work week, at 1.5 times the regular rate; each overtime hour at the rate of the work done in that hour | ESA s. 22(1); guide "Overtime pay" | Everyone except a **confirmed** `manager_supervisor` or `it_professional` (O. Reg. 285/01 s. 8(b), 8(l)). The old "overtime eligible" switch no longer removes overtime: turned off without an exemption it is flagged (`ON.CLASS.REVIEW`) | Hours actually worked (eating periods excluded; rest breaks included, paid or not, O. Reg. 285/01 s. 1.1(1)(b)(ii)) per work week; hours above 44 are overtime, taken from the last hours worked | info |
 | `ON.HOURS.DAILY` | No more than 8 hours in a day, or the established regular workday if longer, unless a written/electronic excess-hours agreement covers it | ESA s. 17(1)(a), 17(2), 17(5) | Not `manager_supervisor`, `it_professional` (O. Reg. 285/01 s. 4) | Hours worked in each "day" = 24-hour period starting with the first work after the previous day ended (Policy Manual, Part VII); limit = max(8, store regular workday, employee's agreed daily hours) | exception (worked) / warning (scheduled) |
 | `ON.HOURS.WEEKLY` | No more than 48 hours in a work week unless agreed in writing/electronically | ESA s. 17(1)(b), 17(3) | as above | Hours worked per work week; limit = max(48, employee's agreed weekly hours) | exception / warning |
 | `ON.REST.DAILY` | At least 11 consecutive hours free from work in each day; cannot be reduced by agreement | ESA s. 18(1); on-call exception s. 18(2) | as above | Longest stretch with no work inside each 24-hour "day" | exception |
@@ -45,9 +45,11 @@ week in progress is heading for it; **info** = a calculation (overtime hours, to
 - **Work week**: the employer may set a recurring seven-day period; otherwise Sunday to Saturday
   (ESA s. 1). ProShifts schedules run Monday to Sunday, so the store's labor policy sets the work
   week start, default Monday, editable.
-- **Hours worked**: time from clock-in to clock-out, minus eating periods. Paid rest breaks at the
-  workplace count as work (O. Reg. 285/01 s. 1.1(1)(b)(ii)). Breaks recorded before this feature
-  have no type: 30 minutes or longer is treated as an eating period, shorter as a rest break.
+- **Hours worked**: time from clock-in to clock-out, minus eating periods. Rest breaks count as
+  work, paid or not, because a rest break other than an eating period is work while the employee
+  must stay at the workplace (O. Reg. 285/01 s. 1.1(1)(b)(ii)). Breaks recorded before this
+  feature have no type: 30 minutes or longer is treated as an eating period, shorter as a rest
+  break.
 - **Store time**: every day and week boundary is the store's own time zone, so a DST day is 23 or
   25 hours long.
 
@@ -62,6 +64,9 @@ Every rule above was re-checked against the ESA, O. Reg. 285/01 (e-Laws, in forc
 - Overtime switch: the Team page's "overtime eligible" switch no longer turns Ontario overtime off.
 - Student rate: requires a birth date and age under 18 on the day worked.
 - Citation: minimum wage now cites ESA s. 23 and 23.1 (O. Reg. 285/01 s. 5 is room and board).
+- Rest breaks: unpaid rest breaks were taken off hours worked. They now count as work
+  (s. 1.1(1)(b)(ii)); only eating periods come off. If staff truly leave the premises on a short
+  break, record it as an eating period or not at all.
 
 Verified as already correct: s. 1.1 (paid rest breaks are work), s. 4(1)(b) covers ss. 17–19 only
 (managers keep eating periods), s. 4(3)(b) (IT professionals: all of Part VII), s. 21.2 three-hour

@@ -40,12 +40,15 @@ def normalize(entry: WorkFact) -> WorkFact:
 # ── Building blocks ────────────────────────────────────────────────────────────
 
 def work_spans(entry: WorkFact) -> List[Span]:
-    """The parts of an entry that are hours of work: clock-in to clock-out minus eating periods
-    and unpaid rest breaks (a paid rest break at the workplace stays work)."""
+    """The parts of an entry that are hours of work: clock-in to clock-out minus eating periods.
+
+    Rest breaks stay work, paid or not: O. Reg. 285/01 s. 1.1(1)(b)(ii) deems a rest break other
+    than an eating period to be work while the employee must remain at the workplace, which is the
+    normal case in a store (pilot QA audit, Dec 2, 2026). Only eating periods come off."""
     entry = normalize(entry)
     spans, cursor = [], entry.start
     for b in sorted(entry.breaks, key=lambda b: b.start):
-        if b.kind == "rest" and b.paid:
+        if b.kind == "rest":
             continue
         bs, be = max(b.start, entry.start), min(b.end, entry.end)
         if be <= bs:

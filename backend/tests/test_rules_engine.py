@@ -104,13 +104,6 @@ def test_paid_eating_period_is_paid_but_not_hours_worked():
     assert res.paid_eating_minutes == 150
 
 
-def test_paid_rest_break_counts_as_work_unpaid_does_not():
-    paid = shift(day(0), 9, 13, rest=[(11, 0, 15, True)])
-    unpaid = shift(day(1), 9, 13, rest=[(11, 0, 15, False)])
-    res = run([paid, unpaid])
-    assert res.worked_minutes == 240 + 225
-
-
 def test_managers_are_exempt_from_overtime_and_hours_but_keep_eating_periods():
     week = [shift(day(i), 7, 19) for i in range(5)]                   # 60 h, no meals
     res = run(week, employee=emp(classification="manager_supervisor"))
@@ -337,3 +330,12 @@ def test_every_finding_cites_its_source():
     week = [shift(day(i), 7, 19) for i in range(7)]
     for f in run(week, history=week).findings:
         assert f.source and f.source_url.startswith("https://www.ontario.ca/")
+
+
+def test_unpaid_rest_break_is_still_hours_worked():
+    """O. Reg. 285/01 s. 1.1(1)(b)(ii): a rest break other than an eating period is work while the
+    employee must stay at the workplace. Before the pilot QA audit an unpaid rest break was
+    taken off hours worked, which undercounted overtime and minimum-wage hours."""
+    unpaid = run([shift(day(0), 9, 17, meal_at=13, rest=((11, 0, 15, False),))])
+    paid = run([shift(day(0), 9, 17, meal_at=13, rest=((11, 0, 15, True),))])
+    assert unpaid.worked_minutes == paid.worked_minutes == 450

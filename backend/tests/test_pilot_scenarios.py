@@ -358,7 +358,7 @@ def test_g_full_pay_period_lifecycle(app, client, store):
         Employment.query.filter_by(user_id=w.staff_a, location_id=w.loc_a).one().hourly_rate = Decimal("99")
         db.session.commit()
     again = client.get(f"/compliance/pay-periods/{pid}/export.csv", headers=w.headers(w.manager_a)).get_data(as_text=True)
-    assert again == csv_text and "99" not in again
+    assert again == csv_text and ",99.00," not in again        # the frozen rate, not today's
     # reopen as owner with a reason, then the history tells the whole story
     assert post(w.owner_a, "reopen", reason="Add a missed tip-out").status_code == 200
     with app.app_context():
