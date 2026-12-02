@@ -19,12 +19,29 @@ convention = {
     "pk": "pk_%(table_name)s",
 }
 
+def rate_limit_key():
+    """Signed-in requests are limited per user, anonymous ones per client IP.
+
+    Keying everything by IP meant every web user shared the Next.js server's
+    single IP, and so a single bucket.
+    """
+    from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
+    try:
+        verify_jwt_in_request(optional=True)
+        identity = get_jwt_identity()
+        if identity:
+            return f"user:{identity}"
+    except Exception:
+        pass  # expired/invalid token: treat as anonymous
+    return get_remote_address()
+
+
 db       = SQLAlchemy(metadata=MetaData(naming_convention=convention))
 migrate  = Migrate()
 jwt      = JWTManager()
 mail     = Mail()
 bcrypt   = Bcrypt()
-limiter  = Limiter(key_func=get_remote_address)
+limiter  = Limiter(key_func=rate_limit_key)
 socketio = SocketIO(cors_allowed_origins="*", async_mode="eventlet")
 celery   = Celery()
 
@@ -58,7 +75,7 @@ def init_extensions(app):
     )
 
     redis_client = redis_lib.from_url(
-        app.config.get("REDIS_URL", "redis://localhost:6379/0"),
+        app.config.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
         decode_responses=True,
     )
 
@@ -69,6 +86,10 @@ def init_extensions(app):
         result_serializer=app.config["CELERY_RESULT_SERIALIZER"],
         accept_content=app.config["CELERY_ACCEPT_CONTENT"],
         timezone=app.config["CELERY_TIMEZONE"],
+        # Run by `celery ... worker -B` (docker-compose worker). Each run is locked per row.
+        beat_schedule={"scheduled-publishing": {"task": "workers.tasks.run_scheduled_publishing",
+                                                "schedule": 60.0},
+                       "attendance-sweep": {"task": "workers.tasks.run_attendance_sweep", "schedule": 60.0}},
     )
 
     class ContextTask(celery.Task):

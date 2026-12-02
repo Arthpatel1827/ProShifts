@@ -27,6 +27,7 @@ import {
     setBiometricEnabled,
     getBiometricType,
 } from '../utils/biometrics';
+import PinCard from '../components/PinCard';
 
 // ── Component ─────────────────────────────────────────────────────────────────
 
@@ -253,6 +254,9 @@ export default function ProfileSettingsScreen({ navigation }: any) {
                         value={user?.role?.name ?? '—'}
                     />
                 </View>
+
+                {/* ── Clock-in PIN for the punch-in tablet ── */}
+                <PinCard onChange={() => navigation.navigate('ClockPin')} />
 
                 {/* ── Security — Biometric toggle ── */}
                 {bioSupported && (

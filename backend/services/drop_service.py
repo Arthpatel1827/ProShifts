@@ -3,6 +3,8 @@ from datetime import datetime
 from extensions import db
 from models import ShiftDrop, ShiftAssignment, Shift, Employment, AppUser
 from services.notification_service import NotificationService
+from utils import timezones as tzu
+from utils.roles import APPROVER_ROLES
 
 notif_svc = NotificationService()
 
@@ -64,7 +66,7 @@ class DropService:
             title=f"Drop Request {status_word.capitalize()}",
             body=(
                 f"Your request to drop the shift on "
-                f"{shift.start_time.strftime('%b %d at %I:%M %p')} "
+                f"{tzu.shift_local_str(shift)} "
                 f"was {status_word}."
             ),
             data={"drop_id": drop_id, "shift_id": drop.shift_id},
@@ -126,7 +128,7 @@ class DropService:
         emp = Employment.query.filter_by(
             user_id=user_id, location_id=location_id, status="active"
         ).first()
-        if not emp or (emp.role.name if emp.role else "").lower() not in ("owner", "manager"):
+        if not emp or (emp.role.name if emp.role else "").lower() not in APPROVER_ROLES:
             raise PermissionError("Manager access required.")
 
     def _notify_managers(self, drop: ShiftDrop, shift: Shift):
@@ -135,7 +137,7 @@ class DropService:
         ).all()
         manager_emps = [
             e for e in emps
-            if e.role and e.role.name.lower() in ("owner", "manager")
+            if e.role and e.role.name.lower() in APPROVER_ROLES
         ]
         employee = AppUser.query.get(drop.user_id)
         name = employee.display_name or employee.username
@@ -146,7 +148,7 @@ class DropService:
                 title="Shift Drop Request",
                 body=(
                     f"{name} wants to drop their shift on "
-                    f"{shift.start_time.strftime('%b %d at %I:%M %p')}. "
+                    f"{tzu.shift_local_str(shift)}. "
                     f"Tap to review."
                 ),
                 data={"drop_id": drop.drop_id, "shift_id": shift.shift_id},

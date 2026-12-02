@@ -121,6 +121,8 @@ export const SEND_ONBOARDING_INVITE_MUTATION = gql`
     sendOnboardingInvite(email: $email, locationId: $locationId, position: $position) {
       inviteId
       email
+      emailSent
+      tempPassword
     }
   }
 `;

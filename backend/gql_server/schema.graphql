@@ -51,6 +51,10 @@ type AuthPayload {
 type InviteResult {
   inviteId: Int!
   email: String!
+  "True when the login details were emailed to the employee."
+  emailSent: Boolean!
+  "Only when the email was NOT sent (email off or failed): give it to the employee yourself."
+  tempPassword: String
 }
 
 type Query {

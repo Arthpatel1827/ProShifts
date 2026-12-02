@@ -11,13 +11,13 @@ import ScheduleScreen from '../screens/admin/ScheduleScreen';
 import MessagingScreen from '../screens/MessagingScreen';
 import ProfileSettingsScreen from '../screens/ProfileSettingsScreen';
 
+import { SUPERVISOR, roleLevel } from '../utils/roles';
+
 const Tab = createBottomTabNavigator();
 
 export default function MainTabs() {
     const { user } = useContext(AuthContext);
-    const isManager = ['owner', 'manager', 'supervisor'].includes(
-        (user?.role?.name ?? '').toLowerCase()
-    );
+    const isManager = roleLevel(user?.role?.name) >= SUPERVISOR;
 
     return (
         <Tab.Navigator

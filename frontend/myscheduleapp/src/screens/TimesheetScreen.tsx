@@ -249,6 +249,13 @@ export default function TimesheetScreen({ navigation }: any) {
                 </Pressable>
                 <Text style={styles.headerTitle}>Timesheet</Text>
                 <Pressable
+                    onPress={() => navigation.navigate('MyAttendance')}
+                    style={styles.clockBtn}
+                    accessibilityLabel="My pay period and attendance"
+                >
+                    <Ionicons name="wallet-outline" size={22} color={colors.primary} />
+                </Pressable>
+                <Pressable
                     onPress={() => navigation.navigate('ClockIn')}
                     style={styles.clockBtn}
                 >

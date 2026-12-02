@@ -1,87 +1,91 @@
 # workers/tasks.py
+import logging
+import os
+import time
+
+import extensions
 from extensions import celery
 
+log = logging.getLogger(__name__)
 
-@celery.task(bind=True, max_retries=3)
-def generate_ai_schedule_task(self, location_id, week_start, manager_user_id):
+# The every-minute jobs touch this file when they finish. docker-compose's worker healthcheck
+# reads its age: no touch for a few minutes means the worker or its beat timer is stuck.
+HEARTBEAT_FILE = os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/proshifts-worker-heartbeat")
+SWEEP_LOCK = "proshifts:lock:attendance-sweep"
+
+
+def _heartbeat():
     try:
-        from datetime import datetime
-        from services.ai_service import AIService
-        from services.shift_service import ShiftService
-        from services.notification_service import NotificationService
-        from utils.socket_events import emit_ai_schedule_ready
+        with open(HEARTBEAT_FILE, "w") as f:
+            f.write(str(int(time.time())))
+    except OSError:
+        log.warning("could not write the worker heartbeat file %s", HEARTBEAT_FILE)
 
-        ai_svc    = AIService()
-        shift_svc = ShiftService()
-        notif_svc = NotificationService()
-
-        shifts_data = ai_svc.generate_schedule(
-            location_id=location_id,
-            week_start=week_start,
-            manager_user_id=manager_user_id,
-        )
-
-        created = []
-        for s in shifts_data:
-            try:
-                shift = shift_svc.create_shift(
-                    caller_user_id=manager_user_id,
-                    location_id=location_id,
-                    start_time=datetime.fromisoformat(s["start_time"]),
-                    end_time=datetime.fromisoformat(s["end_time"]),
-                    break_minutes=s.get("break_minutes", 0),
-                    notes=s.get("notes", ""),
-                    created_by_ai=True,
-                )
-                if s.get("user_id"):
-                    try:
-                        shift_svc.assign_user(
-                            shift_id=shift.shift_id,
-                            user_id=s["user_id"],
-                            caller_user_id=manager_user_id,
-                        )
-                    except Exception:
-                        pass
-                created.append(shift.shift_id)
-            except Exception:
-                continue
-
-        count = len(created)
-        emit_ai_schedule_ready(location_id, manager_user_id, week_start, count)
-        notif_svc.create(
-            user_id=manager_user_id,
-            notif_type="ai_schedule_ready",
-            title="AI Schedule Ready",
-            body=f"AI generated {count} draft shifts for {week_start}. Tap to review.",
-            data={"week_start": week_start, "location_id": location_id, "shift_count": count},
-        )
-        return {"status": "done", "shift_count": count, "shift_ids": created}
-
-    except Exception as exc:
-        raise self.retry(exc=exc, countdown=60)
+# AI schedule generation is no longer a background job that saves shifts: the
+# AI Schedule Copilot (POST /ai/schedule/generate) returns validated recommendations
+# and only POST /ai/schedule/apply — a manager's explicit action — creates drafts.
 
 
 @celery.task(bind=True, max_retries=3)
 def run_staffing_prediction_task(self, location_id, target_week, manager_user_id):
+    from ai.client import AIBadResponse, AINotConfigured
+    from services.ai_service import AIService
+    from services.notification_service import NotificationService
+    from utils.socket_events import emit_ai_prediction
+
     try:
-        from services.ai_service import AIService
-        from services.notification_service import NotificationService
-        from utils.socket_events import emit_ai_prediction
-
-        ai_svc    = AIService()
-        notif_svc = NotificationService()
-
-        prediction = ai_svc.predict_staffing(
-            location_id=location_id, target_week=target_week
-        )
-        emit_ai_prediction(location_id, prediction)
-        notif_svc.create(
-            user_id=manager_user_id,
-            notif_type="ai_prediction_ready",
-            title="Staffing Prediction Ready",
-            body=f"AI staffing forecast for {target_week} is available.",
-            data={"prediction": prediction},
-        )
-        return prediction
+        prediction = AIService().predict_staffing(location_id=location_id, target_week=target_week)
+    except (AINotConfigured, AIBadResponse) as exc:
+        # Retrying won't fix a missing key or an unusable answer.
+        return {"error": exc.message, "code": exc.code, "location_id": location_id}
     except Exception as exc:
         raise self.retry(exc=exc, countdown=60)
+
+    emit_ai_prediction(location_id, prediction)
+    NotificationService().create(
+        user_id=manager_user_id,
+        notif_type="ai_prediction_ready",
+        title="Staffing Prediction Ready",
+        body=f"AI staffing forecast for {target_week} is available.",
+        data={"prediction": prediction},
+    )
+    return prediction
+
+
+@celery.task(name="workers.tasks.run_scheduled_publishing")
+def run_scheduled_publishing():
+    """Every minute (beat): publish weeks whose "publish later" time came, and run
+    auto-schedule for locations that turned it on. Safe to run on several workers."""
+    from services.auto_publish_service import AutoPublishService
+    result = AutoPublishService().run_due()
+    _heartbeat()
+    return result
+
+
+@celery.task(name="workers.tasks.run_attendance_sweep")
+def run_attendance_sweep():
+    """Every minute (beat): missed clock-ins and clock-outs, no-shows, auto punch-out, eating
+    period reminders and missed eating periods. Idempotent: each event is recorded once."""
+    from services.attendance_service import AttendanceService
+    # One sweep at a time: if the last one is still running (slow database, many stores), skip this
+    # minute. The database dedupe keys already stop duplicates; this just avoids wasted work.
+    client = getattr(extensions, "redis_client", None)
+    locked = False
+    if client is not None:
+        try:
+            if not client.set(SWEEP_LOCK, "1", nx=True, ex=300):
+                log.info("attendance sweep skipped: the previous one is still running")
+                return []
+            locked = True
+        except Exception:
+            log.warning("attendance sweep: Redis lock unavailable, running without it")
+    try:
+        result = AttendanceService().sweep()
+    finally:
+        if locked:
+            try:
+                client.delete(SWEEP_LOCK)
+            except Exception:
+                pass
+    _heartbeat()
+    return result

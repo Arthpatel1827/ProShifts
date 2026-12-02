@@ -9,7 +9,7 @@ from services.auth_service import AuthService
 from services.team_service import TeamService
 from services.rbac_service import can_modify_role
 from datetime import date
-
+from utils.roles import APPROVER_ROLES, GENERAL_MANAGER, OWNER, OWNER_ROLES, level
 
 query          = QueryType()
 mutation       = MutationType()
@@ -280,8 +280,8 @@ def resolve_create_role(_, info, locationId: int, name: str):
         location_id=locationId,
         status="active",
     ).first()
-    if not emp or emp.role.name.lower() != "owner":
-        raise GraphQLError("Only owner can create roles")
+    if not emp or emp.role.name.lower() not in OWNER_ROLES:
+        raise GraphQLError("Only an owner or general manager can create roles")
     if Role.query.filter_by(location_id=locationId, name=name.strip()).first():
         raise GraphQLError("Role already exists")
     role = Role(
@@ -306,8 +306,8 @@ def resolve_delete_role(_, info, roleId: int):
         location_id=role.location_id,
         status="active",
     ).first()
-    if not emp or emp.role.name.lower() != "owner":
-        raise GraphQLError("Only owner can delete roles")
+    if not emp or emp.role.name.lower() not in OWNER_ROLES:
+        raise GraphQLError("Only an owner or general manager can delete roles")
     if role.is_system:
         raise GraphQLError("System roles cannot be deleted")
     if role.employments:
@@ -337,8 +337,17 @@ def resolve_update_user_role(_, info, empId: int, roleId: int):
         raise GraphQLError("Forbidden")
     if new_role.name.lower() == "owner" and target_emp.role.name.lower() != "owner":
         raise GraphQLError("Cannot assign Owner role")
+    if level(new_role) == GENERAL_MANAGER and level(current_emp.role) != OWNER:
+        raise GraphQLError("Only an owner can make someone a general manager")
+    was_owner_level = level(target_emp.role) >= GENERAL_MANAGER
     target_emp.role_id = new_role.role_id
     db.session.commit()
+    # Owners and general managers manage every store (services/rbac_service.py).
+    from services.rbac_service import drop_owner_level_access, sync_owner_level_access
+    if level(new_role) >= GENERAL_MANAGER:
+        sync_owner_level_access(target_emp.comp_id)
+    elif was_owner_level:
+        drop_owner_level_access(target_emp.user_id, target_emp.comp_id, target_emp.emp_id)
     return target_emp.user
 
 
@@ -359,8 +368,11 @@ def resolve_send_onboarding_invite(
     if not emp:
         raise GraphQLError("Forbidden")
 
-    if emp.role.name.lower() not in ("owner", "manager"):
+    if emp.role.name.lower() not in APPROVER_ROLES:
         raise GraphQLError("Only owner or manager can invite staff")
+    # Same rule as the REST invite: only an Owner brings in an Owner or General Manager.
+    if level(position or "Staff") >= GENERAL_MANAGER and level(emp.role) != OWNER:
+        raise GraphQLError("Only an owner can invite an owner or general manager")
 
     # Check for duplicate
     existing = OnboardingInvite.query.filter_by(
@@ -375,14 +387,19 @@ def resolve_send_onboarding_invite(
     from services.onboarding_service import OnboardingService
     svc = OnboardingService()
     try:
-        invite, invited_user = svc.create_invite(
+        invite, invited_user, email_sent, temp_password = svc.create_invite(
             company=emp.company,
             location=emp.location,
             email=email,
             position=position or "Staff",
         )
         db.session.refresh(invite)
-        return {"inviteId": invite.form_id, "email": invite.email}
+        # Field names are snake_case here: the schema uses snake_case_fallback_resolvers, which
+        # look up inviteId as "invite_id" (a camelCase key came back null and broke the reply).
+        # Same rule as the REST invite: the temporary password goes back to the manager only
+        # when it could not be emailed, so the new employee can still sign in.
+        return {"invite_id": invite.form_id, "email": invite.email, "email_sent": bool(email_sent),
+                "temp_password": None if email_sent else temp_password}
     except ValueError as e:
         raise GraphQLError(str(e))
     except Exception as e:

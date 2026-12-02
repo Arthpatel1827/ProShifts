@@ -40,6 +40,7 @@ export const shiftStatusTone = {
     cancelled: { tone: "neutral", label: "Cancelled" },
 } as const satisfies Record<string, { tone: Tone; label: string }>;
 
-export const MANAGER_ROLES = ["owner", "manager", "supervisor"] as const;
+export const OWNER_ROLES = ["owner", "general manager"] as const;
+export const MANAGER_ROLES = ["owner", "general manager", "manager", "supervisor"] as const;
 /** Roles the backend accepts for approving swaps, drops and time off. */
-export const APPROVER_ROLES = ["owner", "manager"] as const;
+export const APPROVER_ROLES = ["owner", "general manager", "manager"] as const;

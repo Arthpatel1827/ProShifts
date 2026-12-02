@@ -11,6 +11,9 @@ import SwapShiftScreen from '../screens/SwapShiftScreen';
 import MySwapsScreen from '../screens/MySwapsScreen';
 import ClockInScreen from '../screens/ClockInScreen';
 import TimesheetScreen from '../screens/TimesheetScreen';
+import MyAttendanceScreen from '../screens/MyAttendanceScreen';
+import AttendanceReviewScreen from '../screens/admin/AttendanceReviewScreen';
+import ClockPinScreen from '../screens/ClockPinScreen';
 import TeamStatusScreen from '../screens/TeamStatusScreen';
 import InviteStaffScreen from '../screens/admin/InviteStaffScreen';
 import TeamRolesScreen from '../screens/admin/TeamRolesScreen';
@@ -40,7 +43,10 @@ export type AppStackParamList = {
     SwapShift: undefined;
     MySwaps: undefined;
     ClockIn: undefined;
+    ClockPin: undefined;
     Timesheet: undefined;
+    MyAttendance: undefined;
+    AttendanceReview: { locationId: number };
     TeamStatus: { locationId?: number | null };
     Availability: undefined;
     TimeOff: undefined;
@@ -53,7 +59,7 @@ export type AppStackParamList = {
     ShiftDetail: { shiftId: number; locationId: number };
     ClockManagement: { locationId: number };
     ClockSettings: undefined;
-    AIAssistant: undefined;
+    AIAssistant: { locationId?: number } | undefined;
     EmployeeProfile: { userId: number; locationId: number };
     Analytics: { locationId?: number };
     AdminRequests: { locationId?: number };
@@ -116,6 +122,13 @@ export default function AppStack({ initialRoute = 'Dashboard' }: Props) {
             <Stack.Screen
                 name="Timesheet"
                 component={TimesheetScreen}
+                options={{ headerShown: false }}
+            />
+            <Stack.Screen name="MyAttendance" component={MyAttendanceScreen} options={{ headerShown: false }} />
+            <Stack.Screen name="AttendanceReview" component={AttendanceReviewScreen} options={{ headerShown: false }} />
+            <Stack.Screen
+                name="ClockPin"
+                component={ClockPinScreen}
                 options={{ headerShown: false }}
             />
             <Stack.Screen

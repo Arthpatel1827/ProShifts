@@ -2,6 +2,9 @@
 import axios from 'axios';
 import { API_BASE_URL } from '../config/env';
 import { getAccessToken, getRefreshToken, setTokens, clearTokens } from '../utils/secureStore';
+export { describeApiError } from '../utils/apiError';
+import { clearStoredCredentials } from '../utils/biometrics';
+import { emitSessionExpired, isAuthEndpoint, isSessionRejected } from '../utils/sessionEvents';
 
 // ── Axios instance ─────────────────────────────────────────────────────────────
 export const api = axios.create({ baseURL: API_BASE_URL, timeout: 15000 });
@@ -13,30 +16,44 @@ api.interceptors.request.use(async (config) => {
     return config;
 });
 
-// Auto-refresh access token on 401
+// One refresh at a time: a screen that fires ten requests with a dead token must not send
+// ten refreshes. Every waiting request reuses the same new access token.
+let refreshing: Promise<string> | null = null;
+
+async function refreshAccessToken(): Promise<string> {
+    const refreshToken = await getRefreshToken();
+    if (!refreshToken) throw new Error('No refresh token');
+    const { data } = await axios.post(
+        `${API_BASE_URL}/auth/refresh`,
+        {},
+        { headers: { Authorization: `Bearer ${refreshToken}` }, timeout: 15000 }
+    );
+    await setTokens(data.access_token, refreshToken);
+    return data.access_token;
+}
+
+// A rejected session (expired / revoked / signed by another server) → try one refresh and replay
+// the request. If that fails too, the stored session is dead: clear it and tell the app to sign
+// the user out, so they land on the login screen instead of a screen where nothing loads.
 api.interceptors.response.use(
     (res) => res,
     async (error) => {
         const original = error.config;
-        if (error.response?.status === 401 && !original._retry) {
-            original._retry = true;
-            try {
-                const refreshToken = await getRefreshToken();
-                if (!refreshToken) throw new Error('No refresh token');
-                const { data } = await axios.post(
-                    `${API_BASE_URL}/auth/refresh`,
-                    {},
-                    { headers: { Authorization: `Bearer ${refreshToken}` } }
-                );
-                await setTokens(data.access_token, refreshToken);
-                original.headers.Authorization = `Bearer ${data.access_token}`;
-                return api(original);
-            } catch {
-                await clearTokens();
-                return Promise.reject(error);
-            }
+        if (!original || original._retry || isAuthEndpoint(original.url) || !isSessionRejected(error)) {
+            return Promise.reject(error);
         }
-        return Promise.reject(error);
+        original._retry = true;
+        try {
+            refreshing = refreshing ?? refreshAccessToken().finally(() => { refreshing = null; });
+            const token = await refreshing;
+            original.headers.Authorization = `Bearer ${token}`;
+            return api(original);
+        } catch {
+            await clearTokens();
+            await clearStoredCredentials();
+            emitSessionExpired();
+            return Promise.reject(error);
+        }
     }
 );
 
@@ -100,6 +117,11 @@ export const AdminAPI = {
         position?: string;
     }) => api.post('/onboarding/invite', body),
 
+    // Owner / general manager only. Without confirm: what would happen (a preview).
+    transferEmployee: (user_id: number, body: {
+        from_location_id: number; to_location_id: number; confirm?: boolean;
+    }) => api.post(`/admin/staff/${user_id}/transfer`, body),
+
     getEmployeeProfile: (user_id: number) =>
         api.get(`/admin/staff/${user_id}/profile`),
 
@@ -121,8 +143,9 @@ export const ShiftsAPI = {
     list: (location_id: number, week_start?: string, status?: string) =>
         api.get('/shifts/', { params: { location_id, week_start, status } }),
 
-    mine: (week_start?: string) =>
-        api.get('/shifts/mine', { params: { week_start } }),
+    // include_overlapping: also a shift from the night before that runs into the week.
+    mine: (week_start?: string, include_overlapping = false) =>
+        api.get('/shifts/mine', { params: { week_start, include_overlapping: include_overlapping || undefined } }),
 
     get: (shift_id: number) =>
         api.get(`/shifts/${shift_id}`),
@@ -147,8 +170,9 @@ export const ShiftsAPI = {
     cancel: (shift_id: number) =>
         api.delete(`/shifts/${shift_id}`),
 
-    assign: (shift_id: number, user_id: number) =>
-        api.post(`/shifts/${shift_id}/assign`, { user_id }),
+    assign: (shift_id: number, user_id: number, allow_outside_availability = false) =>
+        api.post(`/shifts/${shift_id}/assign`,
+            allow_outside_availability ? { user_id, allow_outside_availability } : { user_id }),
 
     unassign: (shift_id: number, user_id: number) =>
         api.delete(`/shifts/${shift_id}/assign`, { data: { user_id } }),
@@ -156,11 +180,29 @@ export const ShiftsAPI = {
     publish: (location_id: number, week_start: string) =>
         api.post('/shifts/publish', { location_id, week_start }),
 
+    // Publish later: publish_at is store time, "YYYY-MM-DDTHH:MM".
+    schedulePublish: (location_id: number, week_start: string, publish_at: string) =>
+        api.post<ScheduledPublish>('/shifts/scheduled-publish', { location_id, week_start, publish_at }),
+
+    scheduledPublishes: (location_id: number) =>
+        api.get<{ scheduled: ScheduledPublish[] }>('/shifts/scheduled-publish', { params: { location_id } }),
+
+    cancelScheduledPublish: (publish_id: number) =>
+        api.delete<ScheduledPublish>(`/shifts/scheduled-publish/${publish_id}`),
+
+    autoSchedule: (location_id: number) =>
+        api.get<AutoScheduleSettings>('/shifts/auto-schedule', { params: { location_id } }),
+
+    setAutoSchedule: (body: { location_id: number; enabled: boolean; weekday?: number; time?: string }) =>
+        api.put<AutoScheduleSettings>('/shifts/auto-schedule', body),
+
     laborCost: (location_id: number, week_start: string, hourly_rate?: number) =>
         api.get('/shifts/labor-cost', { params: { location_id, week_start, hourly_rate } }),
 
-    rolesWithStaff: (location_id: number) =>
-        api.get('/shifts/roles-with-staff', { params: { location_id } }),
+    rolesWithStaff: (location_id: number, includeOtherStores = false) =>
+        api.get('/shifts/roles-with-staff', {
+            params: includeOtherStores ? { location_id, include_other_stores: 1 } : { location_id },
+        }),
 
     bulkWeek: (body: {
         location_id: number;
@@ -176,6 +218,17 @@ export const ShiftsAPI = {
     }) => api.post('/shifts/bulk-week', body),
 };
 
+// ── Personal clock-in PIN (for the store's punch-in tablet) ───────────────────
+export const KioskAPI = {
+    pinStatus: () => api.get('/kiosk/pin'),
+    // Your own PIN only (profile → Show). Never anyone else's.
+    revealPin: () => api.get('/kiosk/pin/reveal'),
+    setPin: (pin: string, confirm: string) => api.put('/kiosk/pin', { pin, confirm }),
+    // Managers: a one-time code (10 min) to type on the store tablet, so nobody signs in on it.
+    setupCode: (location_id: number, name: string) =>
+        api.post('/kiosk/setup-codes', { location_id, name }),
+};
+
 // ── Swaps API ──────────────────────────────────────────────────────────────────
 export const SwapsAPI = {
     // Create
@@ -188,6 +241,14 @@ export const SwapsAPI = {
         offered_shift_id: number;
         reason?: string;
     }) => api.post('/swaps/targeted', body),
+
+    // Resulting-schedule check before sending a swap or an offer
+    preview: (body: {
+        shift_id?: number;
+        receiving_user_id?: number;
+        offered_shift_id: number;
+        swap_id?: number;
+    }) => api.post('/swaps/preview', body),
 
     // Offer flow
     makeOffer: (swap_id: number, offered_shift_id: number) =>
@@ -229,8 +290,8 @@ export const SwapsAPI = {
     pendingManager: (location_id: number) =>
         api.get('/swaps/pending-manager', { params: { location_id } }),
 
-    managerDecide: (swap_id: number, approve: boolean) =>
-        api.post(`/swaps/${swap_id}/decide`, { approve }),
+    managerDecide: (swap_id: number, approve: boolean, allow_outside_availability = false) =>
+        api.post(`/swaps/${swap_id}/decide`, { approve, allow_outside_availability }),
 };
 
 // ── Drops API ──────────────────────────────────────────────────────────────────
@@ -280,24 +341,31 @@ export const AvailabilityAPI = {
 };
 
 // ── AI API ─────────────────────────────────────────────────────────────────────
+// One assistant answer is usually two or three model calls (ask → look up the schedule →
+// answer), and the server allows each of them up to NVIDIA_TIMEOUT_SECONDS (60s by
+// default). The app-wide 15s timeout cut these requests off while the server was still
+// working, so AI calls get their own, longer one.
+export const AI_REQUEST_TIMEOUT_MS = 120000;
+const aiOpts = { timeout: AI_REQUEST_TIMEOUT_MS };
+
 export const AIAPI = {
     chat: (body: {
         message: string;
         location_id: number;
         history?: { role: string; content: string }[];
-    }) => api.post('/ai/chat', body),
+    }) => api.post('/ai/chat', body, aiOpts),
 
     generateSchedule: (location_id: number, week_start: string) =>
-        api.post('/ai/generate-schedule', { location_id, week_start }),
+        api.post('/ai/generate-schedule', { location_id, week_start }, aiOpts),
 
     jobStatus: (job_id: string) =>
         api.get(`/ai/job/${job_id}`),
 
     predictStaffing: (location_id: number, week_start: string) =>
-        api.post('/ai/predict-staffing', { location_id, week_start }),
+        api.post('/ai/predict-staffing', { location_id, week_start }, aiOpts),
 
     swapRecommendations: (swap_id: number, location_id: number) =>
-        api.post('/ai/swap-recommendations', { swap_id, location_id }),
+        api.post('/ai/swap-recommendations', { swap_id, location_id }, aiOpts),
 };
 
 // ── Time Entry API ─────────────────────────────────────────────────────────────
@@ -355,6 +423,12 @@ export const AnalyticsAPI = {
         api.get('/admin/analytics/', {
             params: { location_id, period, start_date },
         }),
+    // Hours & cost per employee for one store and week (week_start: any day of the week).
+    // "Breaks next" for the dashboard: who at this store should go on break first.
+    breaks: (location_id: number) =>
+        api.get('/admin/analytics/breaks', { params: { location_id } }),
+    employees: (location_id: number, week_start: string) =>
+        api.get('/admin/analytics/employees', { params: { location_id, week_start } }),
 };
 
 // ── Time Off API ───────────────────────────────────────────────────────────────
@@ -425,4 +499,77 @@ export const MessagingAPI = {
 
     reactToMessage: (message_id: number, emoji: string) =>
         api.post(`/messaging/messages/${message_id}/react`, { emoji }),
+};
+// ── Publish later / auto-schedule ────────────────────────────────────────────
+export type ScheduledPublish = {
+    publish_id: number;
+    location_id: number;
+    week_start: string;
+    publish_at: string;          // UTC ISO
+    publish_at_label: string;    // in store time, e.g. "Fri Mar 5, 8:30 AM"
+    source: 'manual' | 'auto';
+    status: 'pending' | 'done' | 'failed' | 'cancelled';
+    result?: { published?: number; copied?: number; left_off?: { name: string | null; shift: string; reason: string }[]; reason?: string } | null;
+};
+
+export type AutoScheduleSettings = {
+    location_id: number;
+    enabled: boolean;
+    weekday: number;             // 0 = Monday
+    weekday_name: string;
+    time: string;                // HH:MM store time
+    timezone: string;
+    next_run_at: string | null;
+    next_run_label: string | null;
+    next_week_start: string | null;
+    last_run: ScheduledPublish | null;
+};
+
+// ── Workforce Rules Engine: attendance, timesheets, exceptions ─────────────────
+export type AttendanceExceptionItem = {
+    exception_id: number; user_id: number; name: string; kind: string; title: string;
+    severity: 'exception' | 'warning' | 'info'; occurred_on: string; minutes: number | null;
+    description: string; status: 'open' | 'acknowledged' | 'resolved' | 'dismissed'; resolution_note: string | null;
+};
+
+export type MyTimesheet = {
+    period: { period_id: number; start_date: string; end_date: string; status: 'open' | 'closed'; current: boolean };
+    timesheet: {
+        worked_hours: number; regular_hours: number; overtime_hours: number; payable_hours: number;
+        scheduled_hours: number; unpaid_eating_minutes: number; paid_eating_minutes: number; rest_break_minutes: number;
+        approved: boolean; missing_punches: { entry_id: number; clock_in: string }[];
+        entries: { entry_id: number; date: string; clock_in: string; clock_out: string; worked_hours: number;
+                   overtime_hours: number; auto_punched_out: boolean; corrected: boolean }[];
+    };
+};
+
+export type AttendanceDashboard = {
+    attendance: {
+        working: { user_id: number; name: string; entry_id: number; since: string; on_break: boolean; minutes_since_eating: number; eating_due_at: string; minutes_past_shift_end?: number | null }[];
+        not_clocked_in: { user_id: number; name: string; shift_id: number; start: string; minutes_late?: number }[];
+    };
+    breaks: {
+        approaching: { user_id: number; name: string; entry_id: number; eating_due_at: string; minutes_since_eating: number }[];
+        overdue: { user_id: number; name: string; entry_id: number; minutes_since_eating: number }[];
+    };
+    hours: { user_id: number; name: string; worked_hours: number; overtime_hours: number; projected_hours: number | null; status: 'ok' | 'approaching' | 'overtime'; exempt: string | null }[];
+    open_exception_total: number;
+    disclaimer: string;
+};
+
+export const ComplianceAPI = {
+    myTimesheet: (date?: string) =>
+        api.get<MyTimesheet>('/compliance/my-timesheet', { params: date ? { date } : {} }),
+
+    myExceptions: () =>
+        api.get<{ exceptions: AttendanceExceptionItem[] }>('/compliance/exceptions/mine'),
+
+    dashboard: (location_id: number) =>
+        api.get<AttendanceDashboard>('/compliance/dashboard', { params: { location_id } }),
+
+    exceptions: (location_id: number, status = 'open,acknowledged') =>
+        api.get<{ exceptions: AttendanceExceptionItem[] }>('/compliance/exceptions', { params: { location_id, status } }),
+
+    setStatus: (exception_id: number, status: AttendanceExceptionItem['status'], note?: string) =>
+        api.post<AttendanceExceptionItem>(`/compliance/exceptions/${exception_id}/status`, { status, note }),
 };

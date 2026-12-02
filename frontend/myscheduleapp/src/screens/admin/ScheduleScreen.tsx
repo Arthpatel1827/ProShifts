@@ -19,10 +19,13 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { colors } from '../../theme/colors';
-import { ShiftsAPI } from '../../api/api';
+import { AutoScheduleSettings, ScheduledPublish, ShiftsAPI } from '../../api/api';
+import { AutoScheduleSheet, PublishLaterSheet } from '../../components/schedule/PublishSheets';
+import { roleLevel, SUPERVISOR } from '../../utils/roles';
 import { AuthContext } from '../../context/AuthContext';
 import { useQuery } from '@apollo/client/react';
 import { MY_LOCATIONS_QUERY } from '../../graphql/operations';
+import MyWeekView from '../../components/schedule/MyWeekView';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -107,10 +110,11 @@ export default function ScheduleScreen({ navigation, route }: any) {
 
     // ✅ Read-only mode when opened from employee home screen
     const readOnly = route?.params?.readOnly ?? false;
-    const isManager = ['owner', 'manager', 'supervisor'].includes(
-        (user?.role?.name ?? '').toLowerCase()
-    );
+    const isManager = roleLevel(user?.role?.name) >= SUPERVISOR;
     const canEdit = isManager && !readOnly;
+    // Staff see their own week as a visual timeline first; the full team list stays a tap away.
+    const [view, setView] = useState<'mine' | 'team'>('mine');
+    const showMine = !canEdit && view === 'mine';
 
     const [weekStart, setWeekStart] = useState<Date>(() => getWeekStart(new Date()));
     const [shifts, setShifts] = useState<ShiftDetail[]>([]);
@@ -118,10 +122,18 @@ export default function ScheduleScreen({ navigation, route }: any) {
     const [loading, setLoading] = useState(false);
     const [refreshing, setRefreshing] = useState(false);
     const [publishing, setPublishing] = useState(false);
+    const [scheduled, setScheduled] = useState<ScheduledPublish[]>([]);
+    const [auto, setAuto] = useState<AutoScheduleSettings | null>(null);
+    const [laterOpen, setLaterOpen] = useState(false);
+    const [autoOpen, setAutoOpen] = useState(false);
     const [selectedLocationId, setSelectedLocationId] = useState<number | null>(
         route?.params?.locationId ?? null
     );
     const [showLocationPicker, setShowLocationPicker] = useState(false);
+    // Opened from the dashboard with a store: follow it, also when this tab was already open.
+    useEffect(() => {
+        if (route?.params?.locationId) setSelectedLocationId(route.params.locationId);
+    }, [route?.params?.locationId]);
 
     // ── Locations ─────────────────────────────────────────────────────────────
     const { data: locData } = useQuery<MyLocationsData>(MY_LOCATIONS_QUERY, {
@@ -149,6 +161,11 @@ export default function ScheduleScreen({ navigation, route }: any) {
             ]);
             setShifts(shiftsRes.data?.shifts ?? []);
             setLaborCost(costRes.data ?? null);
+            if (canEdit) {
+                // Not critical for the schedule itself: a failure just hides the banners.
+                ShiftsAPI.scheduledPublishes(loc).then(r => setScheduled(r.data?.scheduled ?? [])).catch(() => setScheduled([]));
+                ShiftsAPI.autoSchedule(loc).then(r => setAuto(r.data)).catch(() => setAuto(null));
+            }
         } catch {
             // silent
         } finally {
@@ -196,15 +213,35 @@ export default function ScheduleScreen({ navigation, route }: any) {
     );
 
     // ── Publish ───────────────────────────────────────────────────────────────
+    const pendingHere = scheduled.find(p => p.week_start === formatDate(weekStart)) ?? null;
+
+    const cancelScheduled = (p: ScheduledPublish) => {
+        Alert.alert('Cancel scheduled publish?', `The drafts stay drafts; nothing is published ${p.publish_at_label}.`, [
+            { text: 'Keep', style: 'cancel' },
+            {
+                text: 'Cancel publish', style: 'destructive', onPress: async () => {
+                    try {
+                        await ShiftsAPI.cancelScheduledPublish(p.publish_id);
+                        setScheduled(list => list.filter(x => x.publish_id !== p.publish_id));
+                    } catch (e: any) {
+                        Alert.alert('Error', e?.response?.data?.error ?? 'Could not cancel');
+                    }
+                },
+            },
+        ]);
+    };
+
     const handlePublish = async () => {
         if (!selectedLocationId || draftCount === 0) return;
         Alert.alert(
             'Publish Schedule',
-            `Publish ${draftCount} draft shift${draftCount > 1 ? 's' : ''}? Staff will be notified immediately.`,
+            `Publish ${draftCount} draft shift${draftCount > 1 ? 's' : ''}? Publish now notifies staff immediately; ` +
+            'Publish later lets you pick a day and time.',
             [
                 { text: 'Cancel', style: 'cancel' },
+                { text: 'Publish later…', onPress: () => setLaterOpen(true) },
                 {
-                    text: 'Publish',
+                    text: 'Publish now',
                     onPress: async () => {
                         setPublishing(true);
                         try {
@@ -258,6 +295,25 @@ export default function ScheduleScreen({ navigation, route }: any) {
                 )}
             </View>
 
+            {!canEdit && (
+                <View style={styles.segment} accessibilityRole="tablist">
+                    {(['mine', 'team'] as const).map(v => (
+                        <Pressable
+                            key={v}
+                            onPress={() => setView(v)}
+                            style={[styles.segmentBtn, view === v && styles.segmentBtnOn]}
+                            accessibilityRole="tab"
+                            accessibilityState={{ selected: view === v }}
+                        >
+                            <Text style={[styles.segmentText, view === v && styles.segmentTextOn]}>
+                                {v === 'mine' ? 'My week' : 'Team schedule'}
+                            </Text>
+                        </Pressable>
+                    ))}
+                </View>
+            )}
+
+            {showMine ? <MyWeekView /> : (<>
             {/* Location picker */}
             <Pressable
                 style={styles.locationBar}
@@ -312,6 +368,34 @@ export default function ScheduleScreen({ navigation, route }: any) {
                     <Ionicons name="chevron-forward" size={20} color={colors.text} />
                 </Pressable>
             </View>
+
+            {/* Publish later / auto-schedule — managers only */}
+            {canEdit && pendingHere && (
+                <View style={styles.scheduledBanner}>
+                    <Ionicons name="time-outline" size={18} color={colors.primary} />
+                    <Text style={styles.scheduledText}>
+                        Publishes by itself {pendingHere.publish_at_label}
+                        {pendingHere.source === 'auto' ? ' (auto-schedule)' : ''}
+                    </Text>
+                    <Pressable onPress={() => setLaterOpen(true)} hitSlop={6}>
+                        <Text style={styles.scheduledLink}>Change</Text>
+                    </Pressable>
+                    <Pressable onPress={() => cancelScheduled(pendingHere)} hitSlop={6}>
+                        <Text style={[styles.scheduledLink, { color: colors.error }]}>Cancel</Text>
+                    </Pressable>
+                </View>
+            )}
+            {canEdit && selectedLocationId && (
+                <Pressable style={styles.autoRow} onPress={() => setAutoOpen(true)} accessibilityLabel="Auto-schedule settings">
+                    <Ionicons name="repeat" size={16} color={auto?.enabled ? colors.success : colors.gray} />
+                    <Text style={styles.autoText} numberOfLines={1}>
+                        {auto?.enabled
+                            ? `Auto-schedule on · next ${auto.next_run_label ?? ''}`
+                            : 'Auto-schedule off · publish next week automatically'}
+                    </Text>
+                    <Ionicons name="chevron-forward" size={16} color={colors.gray} />
+                </Pressable>
+            )}
 
             {/* ✅ Labor cost banner — managers only */}
             {canEdit && laborCost && laborCost.total_shifts > 0 && (
@@ -411,6 +495,8 @@ export default function ScheduleScreen({ navigation, route }: any) {
                 </ScrollView>
             )}
 
+            </>)}
+
             {/* ✅ Bottom action bar — managers only */}
             {canEdit && (
                 <View style={styles.bottomBar}>
@@ -444,6 +530,30 @@ export default function ScheduleScreen({ navigation, route }: any) {
                         </Pressable>
                     )}
                 </View>
+            )}
+            {canEdit && selectedLocationId && (
+                <>
+                    <PublishLaterSheet
+                        visible={laterOpen}
+                        onClose={() => setLaterOpen(false)}
+                        locationId={selectedLocationId}
+                        weekStart={formatDate(weekStart)}
+                        weekLabel={formatWeekRange(weekStart)}
+                        draftCount={draftCount}
+                        onScheduled={label => {
+                            setLaterOpen(false);
+                            fetchData(selectedLocationId, weekStart);
+                            Alert.alert('Scheduled', `This week will publish by itself ${label}.`);
+                        }}
+                    />
+                    <AutoScheduleSheet
+                        visible={autoOpen}
+                        onClose={() => setAutoOpen(false)}
+                        locationId={selectedLocationId}
+                        locationName={locationName}
+                        onSaved={settings => { setAuto(settings); setAutoOpen(false); }}
+                    />
+                </>
             )}
         </SafeAreaView>
     );
@@ -571,6 +681,11 @@ const styles = StyleSheet.create({
         backgroundColor: '#fff',
     },
     backBtn: { padding: 4, marginRight: 8 },
+    segment: { flexDirection: 'row', margin: 12, marginBottom: 4, padding: 3, borderRadius: 999, backgroundColor: '#F1F1F6' },
+    segmentBtn: { flex: 1, paddingVertical: 8, borderRadius: 999, alignItems: 'center' },
+    segmentBtnOn: { backgroundColor: '#fff', shadowColor: '#000', shadowOpacity: 0.08, shadowRadius: 4, elevation: 2 },
+    segmentText: { fontSize: 13, fontWeight: '600', color: colors.gray },
+    segmentTextOn: { color: colors.primary, fontWeight: '800' },
     screenTitle: { flex: 1, fontSize: 18, fontWeight: '700', color: colors.text },
     todayBtn: {
         paddingHorizontal: 12,
@@ -783,4 +898,15 @@ const styles = StyleSheet.create({
         backgroundColor: colors.success,
     },
     publishBtnText: { fontSize: 13, fontWeight: '700', color: '#fff' },
+    scheduledBanner: {
+        flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 16, marginBottom: 8,
+        paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, backgroundColor: colors.subtleAccent,
+    },
+    scheduledText: { flex: 1, fontSize: 13, fontWeight: '600', color: colors.text },
+    scheduledLink: { fontSize: 13, fontWeight: '700', color: colors.primary },
+    autoRow: {
+        flexDirection: 'row', alignItems: 'center', gap: 8, marginHorizontal: 16, marginBottom: 8,
+        paddingHorizontal: 12, paddingVertical: 9, borderRadius: 12, borderWidth: 1, borderColor: '#EEEEF4',
+    },
+    autoText: { flex: 1, fontSize: 13, color: colors.text },
 });

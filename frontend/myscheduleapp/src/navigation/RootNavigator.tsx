@@ -3,17 +3,21 @@ import React, { useContext } from 'react';
 import {
     NavigationContainer,
     type LinkingOptions,
+    type NavigatorScreenParams,
 } from '@react-navigation/native';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
 import * as Linking from 'expo-linking';
 import { AuthContext } from '../context/AuthContext';
 import AuthStack from './AuthStack';
 import AppStack from './AppStack';
+import { MANAGER, roleLevel } from '../utils/roles';
 
 import { ApolloProvider } from '@apollo/client/react';
 import { apolloClient } from '../graphql/client';
 
-type RootParamList = { Auth: undefined; App: undefined };
+// Nested navigators take their own params; typed loosely here so deep links to inner screens type-check.
+type Nested = NavigatorScreenParams<Record<string, object | undefined>> | undefined;
+type RootParamList = { Auth: Nested; App: Nested };
 const Root = createNativeStackNavigator<RootParamList>();
 
 const linking: LinkingOptions<RootParamList> = {
@@ -42,10 +46,8 @@ export default function RootNavigator() {
 
     if (!ready) return null;
 
-    const roleName = user?.role?.name?.toLowerCase();
-
-    const isAdmin =
-        roleName === 'owner' || roleName === 'manager';
+    // Owners, general managers and managers start on the admin dashboard (same levels as the server).
+    const isAdmin = roleLevel(user?.role?.name) >= MANAGER;
 
     const initialAppRoute = isAdmin
         ? 'AdminDashboard'

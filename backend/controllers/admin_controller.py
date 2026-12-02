@@ -4,7 +4,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from extensions import db
 from models import AppUser, Employment, Location
 from services.rbac_service import APPROVER_ROLES, company_role_employment
-
+from utils.roles import GENERAL_MANAGER, MANAGER_ROLES, OWNER_ROLES, level
 
 class AdminController:
 
@@ -22,7 +22,7 @@ class AdminController:
 
             admin_emps = [
                 e for e in active_emps
-                if e.role and e.role.name.lower() in ("owner", "manager", "supervisor")
+                if e.role and e.role.name.lower() in MANAGER_ROLES
             ]
 
             if admin_emps:
@@ -66,7 +66,7 @@ class AdminController:
         emp = next(
             (e for e in user.employments
              if e.status == "active" and e.role
-             and e.role.name.lower() in ("owner", "manager")),
+             and e.role.name.lower() in APPROVER_ROLES),
             None,
         )
         if not emp:
@@ -91,7 +91,7 @@ class AdminController:
         emp = next(
             (e for e in user.employments
              if e.status == "active" and e.role
-             and e.role.name.lower() == "owner"),
+             and e.role.name.lower() in OWNER_ROLES),
             None,
         )
         if not emp:
@@ -118,7 +118,7 @@ class AdminController:
              if e.location_id == location_id
              and e.status == "active"
              and e.role
-             and e.role.name.lower() in ("owner", "manager", "supervisor")),
+             and e.role.name.lower() in MANAGER_ROLES),
             None,
         )
         if not caller_emp:
@@ -173,8 +173,9 @@ class AdminController:
 
         target_role = (emp.role.name if emp.role else "").lower()
         caller_role = mgr_emp.role.name.lower()
-        if target_role == "owner" and caller_role != "owner":
-            return jsonify({"error": "Only an owner can change an owner's profile"}), 403
+        # Owner-level profiles (Owner, General Manager) only by someone ranked above them.
+        if level(target_role) >= GENERAL_MANAGER and level(caller_role) <= level(target_role):
+            return jsonify({"error": "Only an owner can change an owner's or general manager's profile"}), 403
 
         data = request.get_json(silent=True) or {}
 
@@ -214,10 +215,17 @@ class AdminController:
         if "notes" in data:
             emp.notes = (data["notes"] or "").strip() or None
 
+        status_changed = False
         if "status" in data and data["status"] in ("active", "inactive"):
+            status_changed = emp.status != data["status"]
             emp.status = data["status"]
 
         db.session.commit()
+        if status_changed:
+            # Active → in #general; inactive → out of the location's channels.
+            from services.messaging_service import MessagingService
+            for e in Employment.query.filter_by(user_id=user_id, comp_id=mgr_emp.comp_id).all():
+                MessagingService().on_employment_changed(user_id, e.location_id)
 
         return jsonify({
             "message": "Profile updated",
@@ -253,6 +261,13 @@ class AdminController:
                 location.loc_lng = (
                     float(data["loc_lng"]) if data["loc_lng"] is not None else None
                 )
+            if "timezone" in data:
+                # Defines the location's calendar day for schedules, attendance and analytics.
+                from utils.timezones import is_valid_timezone
+                tz_name = (data["timezone"] or "").strip()
+                if not is_valid_timezone(tz_name):
+                    return jsonify({"error": "Unknown timezone. Use an IANA name such as America/Toronto."}), 400
+                location.timezone = tz_name
 
             db.session.commit()
 
@@ -264,6 +279,7 @@ class AdminController:
                     "address": location.loc_address,
                     "loc_lat": location.loc_lat,
                     "loc_lng": location.loc_lng,
+                    "timezone": location.timezone,
                 },
             }), 200
 
@@ -295,4 +311,36 @@ class AdminController:
             "notes":             getattr(emp, "notes",             None),
             "hire_date":         emp.start_date.isoformat() if emp.start_date else None,
             "location_id":       emp.location_id,
+            # Whether they've set a personal clock-in PIN — never the PIN itself.
+            "kiosk_pin_set":     bool(getattr(emp, "kiosk_pin_hash", None)),
+            # Joined through an emailed invite, so "Resend invite" applies.
+            "invited":           _was_invited(user.user_email, emp.location_id),
         }
+
+    # ── POST /admin/staff/<user_id>/transfer ──────────────────────────────────
+    # { from_location_id, to_location_id, confirm }  Without confirm: what would happen.
+    def transfer_employee(self, user_id: int):
+        from services.transfer_service import TransferService
+        data = request.get_json(silent=True) or {}
+        try:
+            kw = dict(caller_user_id=int(get_jwt_identity()), user_id=int(user_id),
+                      from_location_id=int(data.get("from_location_id")),
+                      to_location_id=int(data.get("to_location_id")))
+        except (TypeError, ValueError):
+            return jsonify({"error": "from_location_id and to_location_id are required"}), 400
+        svc = TransferService()
+        try:
+            if not data.get("confirm"):
+                return jsonify({"preview": svc.preview(**kw)}), 200
+            return jsonify({"result": svc.transfer(**kw)}), 200
+        except PermissionError as e:
+            return jsonify({"error": str(e)}), 403
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+
+
+def _was_invited(email, location_id) -> bool:
+    from models import OnboardingInvite
+    if not email or not location_id:
+        return False
+    return OnboardingInvite.query.filter_by(email=email, location_id=location_id).first() is not None

@@ -1,5 +1,5 @@
 from models import AppUser, Employment
-
+from utils.roles import APPROVER_ROLES
 
 class TeamService:
 
@@ -18,7 +18,7 @@ class TeamService:
         if not requester_emp:
             raise PermissionError("Forbidden")
 
-        if requester_emp.role.name.lower() not in ("owner", "manager"):
+        if requester_emp.role.name.lower() not in APPROVER_ROLES:
             raise PermissionError("Forbidden")
 
         users = (

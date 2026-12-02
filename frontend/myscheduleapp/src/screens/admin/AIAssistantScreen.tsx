@@ -22,7 +22,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Ionicons }     from '@expo/vector-icons';
 import { colors }       from '../../theme/colors';
-import { AIAPI, AdminAPI } from '../../api/api';
+import { AIAPI, AdminAPI, describeApiError } from '../../api/api';
 import { AuthContext }  from '../../context/AuthContext';
 import { useQuery }     from '@apollo/client/react';
 import { MY_LOCATIONS_QUERY } from '../../graphql/operations';
@@ -219,7 +219,7 @@ const badgeStyles = StyleSheet.create({
 
 // ── Main component ────────────────────────────────────────────────────────────
 
-export default function AIAssistantScreen({ navigation }: any) {
+export default function AIAssistantScreen({ navigation, route }: any) {
     const { user }    = useContext(AuthContext);
     const flatListRef = useRef<FlatList>(null);
 
@@ -227,7 +227,7 @@ export default function AIAssistantScreen({ navigation }: any) {
     const [input,         setInput]         = useState('');
     const [isTyping,      setIsTyping]      = useState(false);
     const [selectedLocId, setSelectedLocId] = useState<number | null>(
-        user?.primaryLocation?.id ?? null
+        route?.params?.locationId ?? user?.primaryLocation?.id ?? null
     );
     const [showCommands,  setShowCommands]  = useState(true);
 
@@ -274,7 +274,7 @@ export default function AIAssistantScreen({ navigation }: any) {
 
     // ── Send message ──────────────────────────────────────────────────────────
     const sendMessage = useCallback(async (text: string) => {
-        if (!text.trim() || !selectedLocId) return;
+        if (!text.trim()) return;
 
         const userMsg: Message = {
             id:        uid(),
@@ -282,6 +282,21 @@ export default function AIAssistantScreen({ navigation }: any) {
             content:   text.trim(),
             timestamp: new Date(),
         };
+
+        // No location yet (the locations list failed to load — usually a signed-out session or no
+        // connection). Say so; sending nothing and showing nothing looks like a broken button.
+        if (!selectedLocId) {
+            setInput('');
+            setShowCommands(false);
+            setMessages(prev => [...prev, userMsg, {
+                id:        uid(),
+                role:      'assistant',
+                content:   "I can't tell which location to use because your locations haven't loaded. " +
+                           'Check your connection, or sign out and back in, then try again.',
+                timestamp: new Date(),
+            }]);
+            return;
+        }
 
         setMessages(prev => [...prev, userMsg]);
         setInput('');
@@ -308,11 +323,11 @@ export default function AIAssistantScreen({ navigation }: any) {
             };
 
             setMessages(prev => [...prev, assistantMsg]);
-        } catch {
+        } catch (e: any) {
             setMessages(prev => [...prev, {
                 id:        uid(),
                 role:      'assistant',
-                content:   'Sorry, I ran into an error. Please try again.',
+                content:   `Sorry, I couldn't answer that. ${describeApiError(e, 'Please try again.')}`,
                 timestamp: new Date(),
             }]);
         } finally {
@@ -497,7 +512,7 @@ export default function AIAssistantScreen({ navigation }: any) {
                     onContentSizeChange={() =>
                         flatListRef.current?.scrollToEnd({ animated: true })
                     }
-                    ListFooterComponent={isTyping ? <TypingIndicator /> : null}
+                    ListFooterComponent={isTyping ? <TypingIndicator /> : undefined}
                 />
 
                 {/* Quick commands */}

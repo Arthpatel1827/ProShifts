@@ -3,6 +3,7 @@ from datetime import date, datetime
 from extensions import db
 from models import TimeOffRequest, Employment, AppUser
 from services.notification_service import NotificationService
+from utils.roles import APPROVER_ROLES
 
 notif_svc = NotificationService()
 
@@ -66,7 +67,7 @@ class TimeOffService:
         emp = Employment.query.filter_by(
             user_id=manager_id, comp_id=req.comp_id, status="active"
         ).first()
-        if not emp or (emp.role.name if emp.role else "").lower() not in ("owner", "manager"):
+        if not emp or (emp.role.name if emp.role else "").lower() not in APPROVER_ROLES:
             raise PermissionError("Manager access required.")
 
         req.status        = "approved" if approve else "rejected"
@@ -134,7 +135,7 @@ class TimeOffService:
 
     def _notify_managers(self, req: TimeOffRequest, emp: Employment):
         all_emps = Employment.query.filter_by(comp_id=emp.comp_id, status="active").all()
-        managers = [e for e in all_emps if e.role and e.role.name.lower() in ("owner", "manager")]
+        managers = [e for e in all_emps if e.role and e.role.name.lower() in APPROVER_ROLES]
         employee = AppUser.query.get(req.user_id)
         name = employee.display_name or employee.username
         type_label = req.request_type.replace("_", " ").title()

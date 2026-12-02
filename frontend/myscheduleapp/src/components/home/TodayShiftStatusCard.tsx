@@ -9,6 +9,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { colors }   from '../../theme/colors';
 import ShiftRing, { RingTone } from './ShiftRing';
+import { timeIn } from '../../utils/zoned';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
@@ -39,6 +40,7 @@ type TodayShift = {
     start_time: string;
     end_time:   string;
     location?:  string | null;
+    timezone?:  string | null;
 };
 
 type ClockSettings = { break_duration_mins: number };
@@ -82,12 +84,9 @@ function getDayNightIcon(): {
 
 // ── Helpers (unchanged from the original) ──────────────────────────────────────
 
-function formatTime(iso: string): string {
-    return new Date(iso).toLocaleTimeString('en-CA', {
-        hour:   '2-digit',
-        minute: '2-digit',
-        hour12: true,
-    });
+// In the store's own time zone (the shift's store), like the rest of its schedule.
+function formatTime(iso: string, tz?: string | null): string {
+    return timeIn(iso, tz ?? undefined);
 }
 
 function formatDuration(minutes: number): string {
@@ -118,9 +117,9 @@ function getBreakElapsed(breakStartIso: string): number {
     return Math.floor((Date.now() - new Date(breakStartIso).getTime()) / 60000);
 }
 
-function getBreakExpectedEnd(breakStartIso: string, durationMins: number): string {
+function getBreakExpectedEnd(breakStartIso: string, durationMins: number, tz?: string | null): string {
     const end = new Date(new Date(breakStartIso).getTime() + durationMins * 60000);
-    return formatTime(end.toISOString());
+    return formatTime(end.toISOString(), tz);
 }
 
 // ── New helper — how far through the scheduled shift are we, 0 to 1 ───────────
@@ -233,7 +232,7 @@ export default function TodayShiftStatusCard({
             progress: 0,
             icon: 'time-outline',
             label: countdown ? `starts in ${countdown}` : 'shift scheduled',
-            primaryText: `${formatTime(todayShift!.start_time)} – ${formatTime(todayShift!.end_time)}`,
+            primaryText: `${formatTime(todayShift!.start_time, todayShift!.timezone)} – ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
         };
     }
 
@@ -247,7 +246,7 @@ export default function TodayShiftStatusCard({
             pulsing: true,
             icon: 'log-in-outline',
             label: 'ready to clock in',
-            primaryText: `${formatTime(todayShift!.start_time)} – ${formatTime(todayShift!.end_time)}`,
+            primaryText: `${formatTime(todayShift!.start_time, todayShift!.timezone)} – ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
             secondaryText: `window closes in ${closesIn || 'soon'}`,
             actionLabel: 'Clock In',
             actionIcon: 'log-in-outline',
@@ -262,7 +261,7 @@ export default function TodayShiftStatusCard({
             progress: getElapsedProgress(todayShift!.start_time, todayShift!.end_time, now.getTime()),
             icon: 'alert-circle-outline',
             label: `${minsLate} min late`,
-            primaryText: `${formatTime(todayShift!.start_time)} – ${formatTime(todayShift!.end_time)}`,
+            primaryText: `${formatTime(todayShift!.start_time, todayShift!.timezone)} – ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
             secondaryText: 'contact your manager',
             actionLabel: 'Locked',
             actionIcon: 'lock-closed-outline',
@@ -276,7 +275,7 @@ export default function TodayShiftStatusCard({
             progress: 1,
             icon: 'close-circle-outline',
             label: 'shift missed',
-            primaryText: `${formatTime(todayShift!.start_time)} – ${formatTime(todayShift!.end_time)}`,
+            primaryText: `${formatTime(todayShift!.start_time, todayShift!.timezone)} – ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
             secondaryText: 'contact your manager',
         };
     }
@@ -289,7 +288,10 @@ export default function TodayShiftStatusCard({
             icon: 'checkmark-circle-outline',
             label: 'on shift',
             primaryText: formatDuration(liveMinutes),
-            secondaryText: `ends ${formatTime(todayShift!.end_time)}`,
+            // Clocked in early: say when the shift starts rather than only when it ends.
+            secondaryText: now.getTime() < new Date(todayShift!.start_time).getTime()
+                ? `starts ${formatTime(todayShift!.start_time, todayShift!.timezone)}`
+                : `ends ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
             actionLabel: 'Clock Out',
             actionIcon: 'log-out-outline',
             onAction: onClockOut,
@@ -299,7 +301,7 @@ export default function TodayShiftStatusCard({
 
     if (status === 'on_break' && activeEntry && activeBreak) {
         const breakMins    = getBreakElapsed(activeBreak.break_start);
-        const expectedEnd  = getBreakExpectedEnd(activeBreak.break_start, settings?.break_duration_mins ?? 30);
+        const expectedEnd  = getBreakExpectedEnd(activeBreak.break_start, settings?.break_duration_mins ?? 30, todayShift?.timezone);
         const isOverBreak  = breakMins > (settings?.break_duration_mins ?? 30);
         ringProps = {
             tone: isOverBreak ? 'danger' : 'warning',
@@ -322,7 +324,7 @@ export default function TodayShiftStatusCard({
             icon: 'checkmark-done-outline',
             label: 'shift complete',
             primaryText: workedMins !== null ? formatDuration(workedMins) : 'shift complete',
-            secondaryText: `${formatTime(todayShift!.start_time)} – ${formatTime(todayShift!.end_time)}`,
+            secondaryText: `${formatTime(todayShift!.start_time, todayShift!.timezone)} – ${formatTime(todayShift!.end_time, todayShift!.timezone)}`,
             actionLabel: 'View Timesheet',
             actionIcon: 'document-text-outline',
             onAction: onTimesheet,
@@ -334,6 +336,14 @@ export default function TodayShiftStatusCard({
     return (
         <View style={styles.ringCard}>
             <ShiftRing size={160} strokeWidth={12} {...ringProps} />
+            {!!todayShift?.location && (
+                <View style={styles.storeLine}>
+                    <Ionicons name="location-outline" size={13} color={colors.gray} />
+                    <Text style={styles.storeText} numberOfLines={1}>
+                        {todayShift.location}{todayShift.role ? ` · ${todayShift.role}` : ''}
+                    </Text>
+                </View>
+            )}
             {secondaryAction && (
                 <Pressable onPress={secondaryAction.onPress} style={styles.secondaryLink} hitSlop={8}>
                     <Ionicons name="cafe-outline" size={14} color={colors.warning} />
@@ -390,4 +400,6 @@ const styles = StyleSheet.create({
         paddingVertical: 4,
     },
     secondaryLinkText: { fontSize: 13, fontWeight: '600', color: colors.warning },
+    storeLine: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 12, maxWidth: '100%' },
+    storeText: { fontSize: 12, color: colors.gray, fontWeight: '600', flexShrink: 1 },
 });

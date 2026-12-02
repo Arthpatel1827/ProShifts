@@ -63,9 +63,12 @@ class AppUser(db.Model):
     display_name  = db.Column(Text)
     push_token    = db.Column(Text, nullable=True)
     created_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    # Only used by the rules engine's minimum-age check (OHSA Reg. 851 s. 4); optional.
+    birth_date    = db.Column(Date, nullable=True)
 
     documents         = db.relationship("UserDocument",    back_populates="user", cascade="all, delete-orphan")
-    employments       = db.relationship("Employment",      back_populates="user", cascade="all, delete-orphan")
+    employments       = db.relationship("Employment",      back_populates="user", cascade="all, delete-orphan",
+                                        foreign_keys="Employment.user_id")
     shift_assignments = db.relationship(
         "ShiftAssignment",
         back_populates="user",
@@ -73,7 +76,8 @@ class AppUser(db.Model):
         foreign_keys="[ShiftAssignment.user_id]",
     )
     notifications = db.relationship("Notification",  back_populates="user", cascade="all, delete-orphan")
-    time_entries  = db.relationship("TimeEntry",     back_populates="user", cascade="all, delete-orphan")
+    time_entries  = db.relationship("TimeEntry",     back_populates="user", cascade="all, delete-orphan",
+                                    foreign_keys="[TimeEntry.user_id]")
 
 
 # ── 4. UserDocument ───────────────────────────────────────────────────────────
@@ -126,8 +130,28 @@ class Employment(db.Model):
     emergency_contact    = db.Column(Text, nullable=True)
     emergency_phone      = db.Column(Text, nullable=True)
     notes                = db.Column(Text, nullable=True)
+    # Personal 4-digit clock-in PIN for the store's punch-in tablet: a keyed hash
+    # (never the PIN), unique within the company so the tablet knows who it is.
+    kiosk_pin_hash       = db.Column(Text, nullable=True, index=True)
+    kiosk_pin_set_at     = db.Column(DateTime, nullable=True)
+    # The same PIN, encrypted (Fernet, key derived from KIOSK_PIN_SECRET), so the employee can
+    # see it on their own profile. Never sent to anyone else. NULL for PINs set before it existed.
+    kiosk_pin_encrypted  = db.Column(Text, nullable=True)
+    # ── Workforce Rules Engine (docs/rules-engine/) ──
+    # Which jurisdiction exemptions apply: standard | manager_supervisor | it_professional.
+    labor_classification   = db.Column(Text, nullable=False, default="standard", server_default="standard")
+    is_student             = db.Column(Boolean, nullable=False, default=False, server_default=db.false())
+    # Written/electronic agreements the employee signed (None = no agreement).
+    daily_hours_agreement  = db.Column(db.Numeric(4, 1), nullable=True)    # ESA s. 17(2)
+    weekly_hours_agreement = db.Column(db.Numeric(5, 1), nullable=True)    # ESA s. 17(3)
+    split_eating_agreement = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 20(2)
+    short_rest_agreement   = db.Column(Boolean, nullable=False, default=False, server_default=db.false())  # s. 18(3)
+    # An exempt classification counts only once a manager confirms the duties (O. Reg. 285/01 s. 4, 8)
+    classification_basis        = db.Column(Text, nullable=True)
+    classification_confirmed_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    classification_confirmed_at = db.Column(DateTime(timezone=True), nullable=True)
 
-    user     = db.relationship("AppUser",  back_populates="employments")
+    user     = db.relationship("AppUser",  back_populates="employments", foreign_keys=[user_id])
     company  = db.relationship("Company",  back_populates="employments")
     location = db.relationship("Location", back_populates="employments")
     role     = db.relationship("Role",     back_populates="employments")
@@ -180,6 +204,8 @@ class Shift(db.Model):
     assignments  = db.relationship("ShiftAssignment", back_populates="shift", cascade="all, delete-orphan")
     swaps        = db.relationship("ShiftSwap", back_populates="shift", cascade="all, delete-orphan", foreign_keys="[ShiftSwap.shift_id]")
     time_entries = db.relationship("TimeEntry",       back_populates="shift", cascade="all, delete-orphan")
+    breaks       = db.relationship("ShiftBreak", back_populates="shift", cascade="all, delete-orphan",
+                                   order_by="ShiftBreak.start_time")
 
     __table_args__ = (
         CheckConstraint(
@@ -187,6 +213,21 @@ class Shift(db.Model):
             name="ck_shift_status",
         ),
     )
+
+
+# ── 8b. ShiftBreak ────────────────────────────────────────────────────────────
+class ShiftBreak(db.Model):
+    """A *scheduled* break inside a shift (when the break is planned). What was actually
+    taken lives in BreakEntry on the time entry; editing one never touches the other.
+    Shift.break_minutes stays the total, so labor cost and the AI keep working."""
+    __tablename__ = "shift_break"
+
+    break_id   = db.Column(BigInteger, primary_key=True)
+    shift_id   = db.Column(BigInteger, db.ForeignKey("shift.shift_id", ondelete="CASCADE"), nullable=False, index=True)
+    start_time = db.Column(DateTime(timezone=True), nullable=False)
+    end_time   = db.Column(DateTime(timezone=True), nullable=False)
+
+    shift = db.relationship("Shift", back_populates="breaks")
 
 
 # ── 9. ShiftAssignment ────────────────────────────────────────────────────────
@@ -197,6 +238,10 @@ class ShiftAssignment(db.Model):
     user_id     = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), primary_key=True)
     assigned_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
     assigned_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id"), nullable=True)
+    # Set when someone from another store of the company covers this one shift (a loan):
+    # the store they normally work at. Only owners and general managers can arrange it.
+    loaned_from_location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="SET NULL"),
+                                        nullable=True)
 
     shift            = db.relationship("Shift",   back_populates="assignments")
     user             = db.relationship("AppUser", back_populates="shift_assignments", foreign_keys=[user_id])
@@ -266,8 +311,19 @@ class TimeEntry(db.Model):
     total_minutes = db.Column(Integer, nullable=True)
     notes         = db.Column(Text, nullable=True)
     created_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    # Last manager correction (the full history is in time_entry_audit).
+    corrected_at  = db.Column(DateTime, nullable=True)
+    corrected_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    # Who made each punch: employee | kiosk | manager | system (auto punch-out).
+    clock_in_source  = db.Column(Text, nullable=True)
+    clock_out_source = db.Column(Text, nullable=True)
+    auto_punched_out = db.Column(Boolean, nullable=False, default=False, server_default=db.false())
+    # Times used for pay when the store rounds punches. NULL = the actual times. The actual
+    # clock_in / clock_out are never changed by rounding.
+    payable_clock_in  = db.Column(DateTime(timezone=True), nullable=True)
+    payable_clock_out = db.Column(DateTime(timezone=True), nullable=True)
 
-    user   = db.relationship("AppUser", back_populates="time_entries")
+    user   = db.relationship("AppUser", back_populates="time_entries", foreign_keys=[user_id])
     shift  = db.relationship("Shift",   back_populates="time_entries")
     breaks = db.relationship(
         "BreakEntry",
@@ -291,8 +347,218 @@ class BreakEntry(db.Model):
     break_start      = db.Column(DateTime(timezone=True), nullable=False)
     break_end        = db.Column(DateTime(timezone=True), nullable=True)
     duration_minutes = db.Column(Integer, nullable=True)
+    # eating | rest. NULL on breaks recorded before the rules engine: read as eating when 30+
+    # minutes, rest otherwise. paid NULL = the company's paid-break setting.
+    kind             = db.Column(Text, nullable=True)
+    paid             = db.Column(Boolean, nullable=True)
 
     time_entry = db.relationship("TimeEntry", back_populates="breaks")
+
+
+# ── 13b. TimeEntryAudit ────────────────────────────────────────────────────────
+class TimeEntryAudit(db.Model):
+    """Every manager correction to worked time: who, when, what it was, what it became,
+    and why. Rows are only ever added."""
+    __tablename__ = "time_entry_audit"
+
+    audit_id   = db.Column(BigInteger, primary_key=True)
+    entry_id   = db.Column(BigInteger, db.ForeignKey("time_entry.entry_id", ondelete="CASCADE"), nullable=False, index=True)
+    break_id   = db.Column(BigInteger, nullable=True)
+    changed_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    changed_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    action     = db.Column(Text, nullable=False)   # clock_in | clock_out | break_added | break_changed | break_removed
+    old_value  = db.Column(Text, nullable=True)
+    new_value  = db.Column(Text, nullable=True)
+    reason     = db.Column(Text, nullable=False)
+
+    changer = db.relationship("AppUser", foreign_keys=[changed_by])
+
+
+# ── 13c. KioskDevice ──────────────────────────────────────────────────────────
+class LaborPolicy(db.Model):
+    """One store's labor rules setup: which jurisdiction's rule set applies and the store's own
+    choices inside it. The legal numbers live in backend/rules/jurisdictions/, never here."""
+    __tablename__ = "labor_policy"
+
+    location_id           = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), primary_key=True)
+    jurisdiction          = db.Column(Text, nullable=False, default="CA-ON")
+    week_start_day        = db.Column(Integer, nullable=False, default=0)      # 0 = Monday (the schedule's week)
+    regular_workday_hours = db.Column(db.Numeric(4, 1), nullable=True)         # if longer than 8 (ESA s. 17(1)(a))
+    workplace_type        = db.Column(Text, nullable=False, default="other")   # other | factory | logging
+    # ── Attendance (minutes; defaults keep ProShifts' original ±15-minute windows) ──
+    early_clock_in_minutes  = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_clock_in_minutes   = db.Column(Integer, nullable=False, default=15, server_default="15")
+    early_clock_out_minutes = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_clock_out_minutes  = db.Column(Integer, nullable=False, default=15, server_default="15")
+    late_grace_minutes      = db.Column(Integer, nullable=False, default=5, server_default="5")
+    missed_clock_in_minutes = db.Column(Integer, nullable=False, default=15, server_default="15")
+    auto_punch_out_minutes  = db.Column(Integer, nullable=True)                 # after scheduled end; NULL = off
+    rounding_minutes        = db.Column(Integer, nullable=False, default=0, server_default="0")  # 0 = off
+    break_reminder_minutes  = db.Column(Integer, nullable=False, default=30, server_default="30")
+    # ── Pay periods ──
+    pay_frequency         = db.Column(Text, nullable=False, default="biweekly", server_default="biweekly")  # weekly | biweekly
+    pay_period_anchor     = db.Column(Date, nullable=True)   # the first day of any one period; NULL = default
+    updated_by            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    updated_at            = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+
+class ComplianceAudit(db.Model):
+    """Every change to a store's labor policy or an employee's classification and agreements:
+    who, when, before, after. Rows are only ever added."""
+    __tablename__ = "compliance_audit"
+
+    audit_id    = db.Column(BigInteger, primary_key=True)
+    comp_id     = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="SET NULL"), nullable=True)
+    subject     = db.Column(Text, nullable=False)        # policy | classification
+    subject_id  = db.Column(BigInteger, nullable=False)  # location_id or emp_id
+    changed_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    changed_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    old_value   = db.Column(db.JSON, nullable=True)
+    new_value   = db.Column(db.JSON, nullable=False)
+
+
+class AttendanceException(db.Model):
+    """Something about attendance a manager should look at: a late arrival, a missed punch, an
+    auto punch-out, a missed eating period. One row per event (dedupe_key), so a job that runs
+    every minute never records or notifies the same thing twice."""
+    __tablename__ = "attendance_exception"
+
+    exception_id  = db.Column(BigInteger, primary_key=True)
+    comp_id       = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    location_id   = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=True, index=True)
+    user_id       = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False, index=True)
+    shift_id      = db.Column(BigInteger, db.ForeignKey("shift.shift_id", ondelete="SET NULL"), nullable=True)
+    entry_id      = db.Column(BigInteger, db.ForeignKey("time_entry.entry_id", ondelete="SET NULL"), nullable=True)
+    kind          = db.Column(Text, nullable=False)
+    severity      = db.Column(Text, nullable=False, default="warning")
+    occurred_on   = db.Column(Date, nullable=False)          # store-local date
+    minutes       = db.Column(Integer, nullable=True)
+    details       = db.Column(db.JSON, nullable=True)
+    status        = db.Column(Text, nullable=False, default="open")   # open | acknowledged | resolved | dismissed
+    resolved_by   = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    resolved_at   = db.Column(DateTime, nullable=True)
+    resolution_note = db.Column(Text, nullable=True)
+    history       = db.Column(db.JSON, nullable=True)        # every status change: who, when, from, to, note
+    dedupe_key    = db.Column(Text, nullable=False, unique=True)
+    created_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('open','acknowledged','resolved','dismissed')", name="ck_attendance_exception_status"),
+    )
+
+
+class PayPeriod(db.Model):
+    """One store's pay period: open while timesheets are reviewed, closed once approved (time in
+    it can then no longer be corrected), reopened only by an owner with a reason."""
+    __tablename__ = "pay_period"
+
+    period_id   = db.Column(BigInteger, primary_key=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False, index=True)
+    start_date  = db.Column(Date, nullable=False)       # store-local, inclusive
+    end_date    = db.Column(Date, nullable=False)       # store-local, inclusive
+    status      = db.Column(Text, nullable=False, default="open")   # open | closed
+    closed_by   = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    closed_at   = db.Column(DateTime, nullable=True)
+    history     = db.Column(db.JSON, nullable=True)     # closes, reopens (who, when, why), reminders sent
+
+    __table_args__ = (
+        UniqueConstraint("location_id", "start_date", name="uq_pay_period_location_start"),
+        CheckConstraint("status IN ('open','closed')", name="ck_pay_period_status"),
+    )
+
+
+class TimesheetApproval(db.Model):
+    """A manager's approval of one employee's timesheet for one pay period, with the numbers
+    frozen at that moment (snapshot), so the export always matches what was approved."""
+    __tablename__ = "timesheet_approval"
+
+    approval_id = db.Column(BigInteger, primary_key=True)
+    period_id   = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id     = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="CASCADE"), nullable=False)
+    approved_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    approved_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    snapshot    = db.Column(db.JSON, nullable=False)
+
+    __table_args__ = (UniqueConstraint("period_id", "user_id", name="uq_timesheet_approval_period_user"),)
+
+
+class KioskDevice(db.Model):
+    """A punch-in tablet a manager set up at a location. Staff don't sign in on it: the
+    device token (stored hashed) says which location it is."""
+    __tablename__ = "kiosk_device"
+
+    device_id       = db.Column(BigInteger, primary_key=True)
+    location_id     = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False, index=True)
+    name            = db.Column(Text, nullable=False)
+    token_hash      = db.Column(db.String(64), nullable=False, unique=True)
+    created_by      = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at      = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    last_seen_at    = db.Column(DateTime, nullable=True)
+    revoked_at      = db.Column(DateTime, nullable=True)
+    failed_attempts = db.Column(Integer, nullable=False, default=0)
+    locked_until    = db.Column(DateTime, nullable=True)
+
+    location = db.relationship("Location")
+
+
+class KioskSetupCode(db.Model):
+    """A one-time code a manager makes on their own phone or computer and types on the
+    tablet, so the tablet never needs anyone's login. Stored hashed; 10 minutes; one use."""
+    __tablename__ = "kiosk_setup_code"
+
+    code_id     = db.Column(BigInteger, primary_key=True)
+    code_hash   = db.Column(db.String(64), nullable=False, unique=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False)
+    name        = db.Column(Text, nullable=False)
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    expires_at  = db.Column(DateTime, nullable=False)
+    used_at     = db.Column(DateTime, nullable=True)
+
+
+class AutoSchedule(db.Model):
+    """A location's "auto-schedule": every week at weekday/publish_time (store time), next
+    week's schedule is published on its own: a copy of this week with the same people, or,
+    when next week already has shifts, those shifts as they are. Off unless turned on."""
+    __tablename__ = "auto_schedule"
+
+    location_id   = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), primary_key=True)
+    enabled       = db.Column(Boolean, nullable=False, default=False)
+    weekday       = db.Column(Integer, nullable=False, default=3)        # 0 = Monday … 6 = Sunday
+    publish_time  = db.Column(db.String(5), nullable=False, default="17:00")  # HH:MM, store time
+    # Runs only count from here, so turning it on (or moving the time) never fires for a
+    # moment that has already passed.
+    active_since  = db.Column(DateTime(timezone=True), nullable=True)
+    last_run_week = db.Column(db.Date, nullable=True)                    # Monday of the week it last published
+    updated_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    updated_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    location = db.relationship("Location")
+
+
+class ScheduledPublish(db.Model):
+    """One week's schedule set to publish by itself at publish_at. source "manual" is a
+    manager's "publish later"; "auto" is a record of an auto-schedule run."""
+    __tablename__ = "scheduled_publish"
+
+    publish_id  = db.Column(BigInteger, primary_key=True)
+    location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="CASCADE"), nullable=False, index=True)
+    week_start  = db.Column(db.Date, nullable=False)
+    publish_at  = db.Column(DateTime(timezone=True), nullable=False, index=True)
+    source      = db.Column(Text, nullable=False, default="manual")
+    status      = db.Column(Text, nullable=False, default="pending")
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = db.Column(DateTime(timezone=True), nullable=True)
+    result      = db.Column(db.JSON, nullable=True)   # what happened: counts, who was left off, or why it failed
+
+    __table_args__ = (
+        CheckConstraint("source IN ('manual','auto')", name="ck_scheduled_publish_source"),
+        CheckConstraint("status IN ('pending','done','failed','cancelled')", name="ck_scheduled_publish_status"),
+        db.Index("uq_scheduled_publish_pending_week", "location_id", "week_start", unique=True,
+                 postgresql_where=db.text("status = 'pending'")),
+    )
 
 
 # ── 14. OnboardingInvite ──────────────────────────────────────────────────────

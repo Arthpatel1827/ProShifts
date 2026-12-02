@@ -17,11 +17,12 @@ import { colors } from '../../theme/colors';
 import { ShiftsAPI, AdminAPI } from '../../api/api';
 import { useQuery } from '@apollo/client/react';
 import { LOCATION_ROLES_QUERY, GET_TEAM_MEMBERS_QUERY } from '../../graphql/operations';
+import { canWorkRole, isOwnerLevel, roleLevel } from '../../utils/roles';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 type Role   = { id: number; name: string; isSystem: boolean };
-type Member = { id: number; username: string; display_name?: string | null };
+type Member = { id: number; username: string; display_name?: string | null; role?: { name: string } | null };
 
 type RolesData   = { locationRoles: Role[] };
 type MembersData = { teamMembers: Member[] };
@@ -86,9 +87,16 @@ export default function CreateShiftScreen({ route, navigation }: any) {
             fetchPolicy: 'cache-and-network',
         }
     );
-    const members = membersData?.teamMembers ?? [];
-
     const selectedRole = roles.find(r => r.id === selectedRoleId);
+    // Only people allowed to work the chosen role: their own level or below (team members
+    // can cover any team role). Owners and general managers don't work shifts.
+    const members = (membersData?.teamMembers ?? []).filter(m =>
+        !isOwnerLevel(m.role?.name) &&
+        (!selectedRole || canWorkRole(roleLevel(m.role?.name), roleLevel(selectedRole.name))));
+    useEffect(() => {
+        const allowed = new Set(members.map(m => m.id));
+        setSelectedUserIds(prev => prev.filter(id => allowed.has(id)));
+    }, [selectedRoleId, membersData]);
 
     const toggleMember = (id: number) => {
         setSelectedUserIds(prev =>
@@ -134,21 +142,24 @@ export default function CreateShiftScreen({ route, navigation }: any) {
             const shiftId = data?.shift?.shift_id;
 
             // 2) Assign selected staff
+            const failed: string[] = [];
             if (shiftId && selectedUserIds.length > 0) {
                 await Promise.all(
                     selectedUserIds.map(uid =>
-                        ShiftsAPI.assign(shiftId, uid).catch(() => {})
+                        ShiftsAPI.assign(shiftId, uid).catch((e: any) => {
+                            const m = members.find(x => x.id === uid);
+                            failed.push(`${m?.display_name || m?.username || 'Someone'}: ${e?.response?.data?.error ?? 'could not be assigned'}`);
+                        })
                     )
                 );
             }
 
+            const assigned = selectedUserIds.length - failed.length;
             Alert.alert(
-                'Shift Created ✓',
+                failed.length ? 'Shift created — not everyone was assigned' : 'Shift Created ✓',
                 `Draft shift created for ${formatDateDisplay(date)}.${
-                    selectedUserIds.length > 0
-                        ? ` ${selectedUserIds.length} staff assigned.`
-                        : ''
-                }`,
+                    assigned > 0 ? ` ${assigned} staff assigned.` : ''
+                }${failed.length ? `\n\n${failed.join('\n')}` : ''}`,
                 [{ text: 'OK', onPress: () => navigation.goBack() }]
             );
         } catch (e: any) {
@@ -383,7 +394,7 @@ export default function CreateShiftScreen({ route, navigation }: any) {
                             {loadingMembers ? (
                                 <ActivityIndicator style={{ margin: 12 }} color={colors.primary} />
                             ) : members.length === 0 ? (
-                                <Text style={styles.emptyText}>No staff at this location yet.</Text>
+                                <Text style={styles.emptyText}>{selectedRole ? `Nobody here can work a ${selectedRole.name} shift.` : 'No staff at this location yet.'}</Text>
                             ) : (
                                 members.map(member => {
                                     const selected = selectedUserIds.includes(member.id);

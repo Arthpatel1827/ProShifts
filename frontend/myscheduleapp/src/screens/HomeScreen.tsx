@@ -26,6 +26,7 @@ import QuickActionsCard from '../components/home/QuickActionsCard';
 import AlertsCard, { AlertItem } from '../components/home/AlertsCard';
 import TodayShiftStatusCard from '../components/home/TodayShiftStatusCard';
 import { AuthContext } from '../context/AuthContext';
+import { timeIn } from '../utils/zoned';
 import { ShiftsAPI, TimeEntryAPI, AdminAPI } from '../api/api';
 import { useNotifications } from '../hooks/useNotifications';
 import { MY_LOCATIONS_QUERY } from '../graphql/operations';
@@ -41,6 +42,8 @@ type ShiftDetail = {
     end_time: string;
     break_minutes: number;
     status: string;
+    location_name?: string | null;
+    timezone?: string | null;
     assignments: { user_id: number }[];
 };
 
@@ -576,8 +579,14 @@ function ShiftRow({ shift }: { shift: ShiftDetail }) {
             </View>
             <View style={rowStyles.info}>
                 <Text style={rowStyles.role} numberOfLines={1}>{shift.role ?? 'Shift'}</Text>
+                {!!shift.location_name && (
+                    <Text style={rowStyles.store} numberOfLines={1}>
+                        <Ionicons name="location-outline" size={11} color={colors.gray} /> {shift.location_name}
+                    </Text>
+                )}
                 <Text style={rowStyles.time}>
-                    {formatShiftTime(shift.start_time)} – {formatShiftTime(shift.end_time)}
+                    {/* In the store's own time zone, like the rest of its schedule. */}
+                    {timeIn(shift.start_time, shift.timezone ?? undefined)} – {timeIn(shift.end_time, shift.timezone ?? undefined)}
                     {'  ·  '}{calcHours(shift.start_time, shift.end_time, shift.break_minutes)}
                 </Text>
             </View>
@@ -591,6 +600,7 @@ function ShiftRow({ shift }: { shift: ShiftDetail }) {
 }
 
 const rowStyles = StyleSheet.create({
+    store: { fontSize: 11, color: colors.gray, marginTop: 1 },
     row: {
         flexDirection: 'row',
         alignItems: 'center',
