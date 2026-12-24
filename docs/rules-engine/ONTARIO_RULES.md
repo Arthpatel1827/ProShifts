@@ -86,9 +86,8 @@ minimum ages 14 (serving areas, stores) / 15 (restaurant kitchens).
 
 - Overtime averaging agreements (ESA s. 22(2)–(3.1): written, up to 4 weeks, expiry within 2
   years, no Director approval since 2019), time off in lieu (s. 22(7): 1.5 h per overtime hour,
-  within 3 or 12 months), public holiday pay (regular wages and vacation pay in the 4 work weeks
-  before ÷ 20) and premium pay (1.5 times for hours worked on the holiday). Restaurants can require
-  work on a public holiday that falls on a normal working day.
+  within 3 or 12 months). Public holiday pay and premium pay are implemented since M7: see
+  [PUBLIC_HOLIDAYS.md](PUBLIC_HOLIDAYS.md).
 - Industry special thresholds and the seasonal hotel/restaurant rule (O. Reg. 285/01 s. 14:
   overtime after 50 hours for someone employed 24 weeks or less in a year and given room and
   board); room-and-board amounts counted as wages (s. 5); tips and tip pooling (ESA Part XIV.1).

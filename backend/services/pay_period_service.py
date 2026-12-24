@@ -15,7 +15,11 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from datetime import date, datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy.exc import IntegrityError
 
 from extensions import db
 from models import (AttendanceException, Employment, LaborPolicy, Location, PayPeriod, Shift, ShiftAssignment, TimeEntry,
@@ -60,6 +64,34 @@ def _h(minutes):
 # Only periods that ended this recently get the "timesheets to approve" alert.
 REMINDER_LOOKBACK_DAYS = 7
 
+
+def _holidays_between(lo, hi):
+    from rules.holidays import holidays_between
+    return holidays_between(lo, hi)
+
+
+def _holiday_name(d):
+    from rules.holidays import holiday_name
+    return holiday_name(d)
+
+
+def _holiday_detail(snapshot):
+    """One readable line per holiday part paid in this export: date, path, window and formula."""
+    parts = []
+    for it in snapshot.get("holidays") or []:
+        for pay in it.get("payable") or []:
+            if pay.get("already_paid_in_period"):
+                continue
+            label = f"{it.get('holiday_name')} {it.get('holiday_date')}"
+            if pay.get("part") == "substitute":
+                label += f" (substitute {pay.get('pay_date')})"
+            how = (it.get("decision") or {}).get("path") or ""
+            if it.get("external"):
+                how += f"; payroll provider {it['external'].get('reference')}"
+            parts.append(f"{label}: {how}; {pay.get('window_start')}..{pay.get('window_end')}; "
+                         f"{pay.get('formula') or ''} -> {pay.get('holiday_pay')}")
+    return " | ".join(parts)
+
 class PayPeriodService:
 
     # ── Settings and period dates ────────────────────────────────────────────────
@@ -89,6 +121,12 @@ class PayPeriodService:
                 if not d:
                     raise ValueError("pay_period_anchor must be YYYY-MM-DD")
                 out["pay_period_anchor"] = d
+        if "holiday_history_start" in data:
+            v = data["holiday_history_start"]
+            d = tzu.parse_date(v) if v else None
+            if v and not d:
+                raise ValueError("holiday_history_start must be YYYY-MM-DD")
+            out["holiday_history_start"] = d
         return out
 
     def bounds_for(self, location_id, day: date):
@@ -146,6 +184,12 @@ class PayPeriodService:
         ids |= {a.user_id for a in ShiftAssignment.query.join(Shift, Shift.shift_id == ShiftAssignment.shift_id)
                 .filter(Shift.location_id == p.location_id, Shift.start_time >= lo, Shift.start_time < hi).all()}
         ids |= {t.user_id for t in self._store_entries_q(p.location_id, lo, hi).all()}
+        # Holiday pay payable here, even with no shift (ESA Part X)
+        from models import HolidayEntitlement
+        ids |= {e.user_id for e in HolidayEntitlement.query.filter(
+            HolidayEntitlement.pay_location_id == p.location_id,
+            db.or_(HolidayEntitlement.holiday_date.between(p.start_date, p.end_date),
+                   HolidayEntitlement.substitute_date.between(p.start_date, p.end_date))).all()}
         return sorted(ids)
 
     @staticmethod
@@ -160,7 +204,7 @@ class PayPeriodService:
             q = q.filter(TimeEntry.user_id == user_id)
         return q.order_by(TimeEntry.clock_in)
 
-    def build_timesheet(self, p, user_id):
+    def build_timesheet(self, p, user_id, approving=False):
         loc = p.location_id
         tz = tzu.location_tz_by_id(loc)
         lo, _ = tzu.day_bounds(tz, p.start_date)
@@ -185,7 +229,24 @@ class PayPeriodService:
 
         facts = {f.entry_id: f for f in (compliance.work_facts(user_id, emp.comp_id, lo - timedelta(days=1),
                                                                 hi + timedelta(days=1)) if emp else [])}
-        rows, tot = [], dict(worked=0.0, overtime=0.0, eating=0.0, paid_eating=0.0, rest=0.0, payable=0.0)
+        from services.holiday_service import HolidayService, entry_pay
+        hol = HolidayService()
+        if hol.is_ontario(loc):
+            for hd, _ in _holidays_between(p.start_date, p.end_date):
+                comp_id, users = hol.covered(loc, hd)
+                if user_id in users:
+                    hol.ensure(comp_id, user_id, hd)
+            if emp:   # premium marks depend on holiday decisions just ensured: recompute overtime
+                overtime_by_entry = {}
+                ws = work_week_start(p.start_date, policy.week_start_day)
+                while ws <= p.end_date:
+                    res = compliance.evaluate_employee(emp, loc, ws)
+                    for k, v in res["overtime_by_entry"].items():
+                        overtime_by_entry[int(k)] = overtime_by_entry.get(int(k), 0) + v
+                    ws += timedelta(days=7)
+        rate = Decimal(emp.hourly_rate) if emp and emp.hourly_rate is not None else None
+        money = dict(regular=Decimal(0), overtime=Decimal(0), premium=Decimal(0))
+        rows, tot = [], dict(worked=0.0, overtime=0.0, eating=0.0, paid_eating=0.0, rest=0.0, payable=0.0, premium=0.0)
         missing = []
         for t in entries:
             f = facts.get(t.entry_id)
@@ -203,9 +264,17 @@ class PayPeriodService:
                 pout = tzu.as_aware_utc(t.payable_clock_out or t.clock_out)
                 delta = ((pout - pin) - (tzu.as_aware_utc(t.clock_out) - tzu.as_aware_utc(t.clock_in))).total_seconds() / 60
             payable = worked + paid_eating + delta
+            premium_min = worked if f.premium else 0.0
+            if f.premium:
+                ot = 0.0
             for k, v in (("worked", worked), ("overtime", ot), ("eating", eating), ("paid_eating", paid_eating),
-                         ("rest", rest), ("payable", payable)):
+                         ("rest", rest), ("payable", payable), ("premium", premium_min)):
                 tot[k] += v
+            pay = entry_pay(t, rate, ot, f.premium, facts=f) if rate is not None else None
+            if pay:
+                money["regular"] += pay["regular_wages"]
+                money["overtime"] += pay["overtime_pay"]
+                money["premium"] += pay["premium_pay"]
             rows.append({"entry_id": t.entry_id, "date": tzu.as_aware_utc(t.clock_in).astimezone(tz).date().isoformat(),
                          "clock_in": tzu.as_aware_utc(t.clock_in).isoformat(),
                          "clock_out": tzu.as_aware_utc(t.clock_out).isoformat(),
@@ -214,6 +283,11 @@ class PayPeriodService:
                          "clock_in_source": t.clock_in_source, "clock_out_source": t.clock_out_source,
                          "auto_punched_out": bool(t.auto_punched_out), "worked_hours": _h(worked),
                          "overtime_hours": _h(ot), "eating_minutes": round(eating), "rest_minutes": round(rest),
+                         "premium_hours": _h(premium_min), "paid_eating_minutes": round(paid_eating),
+                         "holiday": _holiday_name(tzu.as_aware_utc(t.clock_in).astimezone(tz).date()),
+                         "regular_wages": str(pay["regular_wages"]) if pay else None,
+                         "overtime_pay": str(pay["overtime_pay"]) if pay else None,
+                         "premium_pay": str(pay["premium_pay"]) if pay else None,
                          "corrected": t.corrected_at is not None})
 
         corrections = (TimeEntryAudit.query.filter(TimeEntryAudit.entry_id.in_(entry_ids or {-1}),
@@ -231,6 +305,14 @@ class PayPeriodService:
             AttendanceException.occurred_on >= p.start_date, AttendanceException.occurred_on <= p.end_date).count()
         approval = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=user_id).first()
         unresolved = [f for f in findings if f["severity"] == "exception"]
+        # Public holidays (ESA Part X): one evaluation, shared with the review screen and the export.
+        holidays = hol.period_items(p, user_id, approving=approving) if emp else []
+        holiday_pay = Decimal(0)
+        for it in holidays:
+            for pay_part in it["payable"]:
+                if pay_part["holiday_pay"] and not pay_part["already_paid_in_period"]:
+                    holiday_pay += Decimal(pay_part["holiday_pay"])
+        blockers = hol.blocking(holidays)
         from models import AppUser
         u = AppUser.query.get(user_id)
         return {
@@ -239,7 +321,15 @@ class PayPeriodService:
             "hourly_rate": str(emp.hourly_rate) if emp and emp.hourly_rate is not None else None,
             "classification": (emp.labor_classification or "standard") if emp else None,
             "scheduled_hours": _h(scheduled), "worked_hours": _h(tot["worked"]),
-            "regular_hours": _h(tot["worked"] - tot["overtime"]), "overtime_hours": _h(tot["overtime"]),
+            "regular_hours": _h(tot["worked"] - tot["overtime"] - tot["premium"]), "overtime_hours": _h(tot["overtime"]),
+            "premium_hours": _h(tot["premium"]),
+            "regular_pay": str(money["regular"]) if rate is not None else None,
+            "overtime_pay": str(money["overtime"]) if rate is not None else None,
+            "premium_pay": str(money["premium"]) if rate is not None else None,
+            "holiday_pay": str(holiday_pay.quantize(Decimal("0.01"))),
+            "total_pay": (str((money["regular"] + money["overtime"] + money["premium"] + holiday_pay).quantize(Decimal("0.01")))
+                          if rate is not None else None),
+            "holidays": holidays, "holiday_blockers": blockers,
             "payable_hours": _h(tot["payable"]), "eating_minutes": round(tot["eating"]),
             "paid_eating_minutes": round(tot["paid_eating"]), "unpaid_eating_minutes": round(tot["eating"] - tot["paid_eating"]),
             "rest_break_minutes": round(tot["rest"]), "missing_punches": missing,
@@ -256,8 +346,11 @@ class PayPeriodService:
         p = self._period(period_id)
         _can(caller_user_id, p.location_id, MANAGER_ROLES, "Supervisor or above at this store required")
         today = tzu.local_today(tzu.location_tz_by_id(p.location_id))
+        from services.holiday_service import HolidayService
+        HolidayService().ensure_period(p)
         sheets = [self.build_timesheet(p, uid) for uid in self._people(p)]
-        sheets = [s for s in sheets if s["entries"] or s["missing_punches"] or s["scheduled_hours"] or s["approved"]]
+        sheets = [s for s in sheets if s["entries"] or s["missing_punches"] or s["scheduled_hours"] or s["approved"]
+                  or any(it["pays_here"] for it in s["holidays"])]
         summary = {
             "timesheets": len(sheets), "approved": sum(s["approved"] for s in sheets),
             "awaiting_approval": sum(not s["approved"] for s in sheets),
@@ -265,6 +358,7 @@ class PayPeriodService:
             "incomplete": sum(1 for s in sheets if s["missing_punches"]),
             "worked_hours": round(sum(s["worked_hours"] for s in sheets), 2),
             "overtime_hours": round(sum(s["overtime_hours"] for s in sheets), 2),
+            "holiday_review": sum(1 for s in sheets if s["holiday_blockers"]),
         }
         return {"period": self._period_dict(p, today), "summary": summary, "timesheets": sheets}
 
@@ -297,15 +391,24 @@ class PayPeriodService:
         if user_id == caller_user_id and _role(_employment_at(caller_user_id, p.location_id)) not in OWNER_ROLES:
             raise PermissionError("You can't approve your own timesheet; ask an owner")
         _require_employee(user_id, p.location_id)
-        sheet = self.build_timesheet(p, user_id)
+        sheet = self.build_timesheet(p, user_id, approving=True)
         if sheet["missing_punches"]:
             raise ValueError("This timesheet has a punch with no clock-out. Correct it before approving.")
+        if sheet["holiday_blockers"]:
+            raise ValueError("Public holiday pay needs review before approval: " + " | ".join(sheet["holiday_blockers"]))
         row = TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).first()
         if row:
             raise ValueError("Already approved")
+        at = datetime.utcnow()
         db.session.add(TimesheetApproval(period_id=period_id, user_id=user_id, approved_by=caller_user_id,
-                                         approved_at=datetime.utcnow(), snapshot=sheet))
-        db.session.commit()
+                                         approved_at=at, snapshot=json.loads(json.dumps(sheet, default=str))))
+        from services.holiday_service import HolidayService
+        HolidayService().freeze(p, user_id, sheet["holidays"], at)
+        try:
+            db.session.commit()
+        except IntegrityError:
+            db.session.rollback()
+            raise ValueError("Already approved")
         return self.build_timesheet(p, user_id)
 
     def unapprove(self, *, caller_user_id, period_id, user_id):
@@ -315,6 +418,8 @@ class PayPeriodService:
             raise ValueError("This pay period is closed; reopen it first")
         _require_employee(user_id, p.location_id)
         TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).delete()
+        from services.holiday_service import HolidayService
+        HolidayService().unfreeze(p, user_id)
         db.session.commit()
         return self.build_timesheet(p, user_id)
 
@@ -327,8 +432,11 @@ class PayPeriodService:
         if today <= p.end_date:
             raise ValueError("A pay period can only be closed after its last day")
         sheets = [self.build_timesheet(p, uid) for uid in self._people(p)]
+        # Holiday pay owed with no shift counts too: it must never silently miss the export.
         waiting = [s["name"] for s in sheets
-                   if (s["entries"] or s["missing_punches"]) and not s["approved"]]
+                   if (s["entries"] or s["missing_punches"] or s.get("holiday_blockers")
+                       or any(pp for it in s.get("holidays", []) if it.get("pays_here") for pp in it["payable"]))
+                   and not s["approved"]]
         if waiting:
             raise ValueError(f"Approve every timesheet first: {', '.join(n or '?' for n in waiting)}")
         p.status, p.closed_by, p.closed_at = "closed", caller_user_id, datetime.utcnow()
@@ -353,6 +461,7 @@ class PayPeriodService:
     # ── Export ──────────────────────────────────────────────────────────────────
     COLUMNS = ["employee_id", "emp_id", "name", "email", "store", "period_start", "period_end", "hourly_rate",
                "regular_hours", "overtime_hours", "worked_hours", "payable_hours", "scheduled_hours",
+               "premium_hours", "regular_pay", "overtime_pay", "premium_pay", "holiday_pay", "total_pay", "holiday_detail",
                "paid_eating_minutes", "unpaid_eating_minutes", "rest_break_minutes", "manager_corrections",
                "system_adjustments", "approved_by", "approved_at", "rulesets"]
 
@@ -370,7 +479,8 @@ class PayPeriodService:
             s = a.snapshot
             row = {**s, "employee_id": s["user_id"], "store": store, "period_start": p.start_date.isoformat(),
                    "period_end": p.end_date.isoformat(), "approved_by": a.approved_by,
-                   "approved_at": a.approved_at.isoformat(), "rulesets": "; ".join(s.get("rulesets", []))}
+                   "approved_at": a.approved_at.isoformat(), "rulesets": "; ".join(s.get("rulesets", [])),
+                   "holiday_detail": _holiday_detail(s)}
             w.writerow([_csv_safe(row.get(c, "")) for c in self.COLUMNS])
         return buf.getvalue(), f"payroll_{store.replace(' ', '_')}_{p.start_date}_{p.end_date}.csv"
 

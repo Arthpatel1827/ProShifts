@@ -157,11 +157,13 @@ class ComplianceService:
                 "workplace_type": p.workplace_type, "timezone": str(tzu.location_tz_by_id(location_id)),
                 "attendance": att, "rounding_note": ROUNDING_NOTE if att["rounding_minutes"] else None,
                 "pay_frequency": (row.pay_frequency if row else None) or "biweekly",
-                "pay_period_anchor": row.pay_period_anchor.isoformat() if row and row.pay_period_anchor else None}
+                "pay_period_anchor": row.pay_period_anchor.isoformat() if row and row.pay_period_anchor else None,
+                "holiday_history_start": row.holiday_history_start.isoformat() if row and row.holiday_history_start else None}
 
     # ── Employee classification and agreements ──────────────────────────────────
     _CLASS_FIELDS = ("labor_classification", "is_student", "daily_hours_agreement", "weekly_hours_agreement",
-                     "split_eating_agreement", "short_rest_agreement", "overtime_eligible", "birth_date")
+                     "split_eating_agreement", "short_rest_agreement", "overtime_eligible", "birth_date",
+                     "vacation_pay_method", "vacation_pay_percent")
 
     def get_classification(self, *, caller_user_id, emp_id):
         emp = Employment.query.get(emp_id)
@@ -204,6 +206,13 @@ class ComplianceService:
             emp.daily_hours_agreement = _num(data["daily_hours_agreement"], "daily_hours_agreement", 8, 24)
         if "weekly_hours_agreement" in data:
             emp.weekly_hours_agreement = _num(data["weekly_hours_agreement"], "weekly_hours_agreement", 48, 168)
+        if "vacation_pay_method" in data:
+            if data["vacation_pay_method"] not in (None, "", "each_pay", "when_taken"):
+                raise ValueError("vacation_pay_method must be each_pay or when_taken")
+            emp.vacation_pay_method = data["vacation_pay_method"] or None
+        if "vacation_pay_percent" in data:
+            # ESA s. 35.2: at least 4% (6% after five years); never assumed, always entered.
+            emp.vacation_pay_percent = _num(data["vacation_pay_percent"], "vacation_pay_percent", 4, 20)
         if "birth_date" in data:
             bd = tzu.parse_date(data["birth_date"]) if data["birth_date"] else None
             if data["birth_date"] and not bd:
@@ -237,6 +246,8 @@ class ComplianceService:
                 "weekly_hours_agreement": f(emp.weekly_hours_agreement),
                 "split_eating_agreement": bool(emp.split_eating_agreement),
                 "short_rest_agreement": bool(emp.short_rest_agreement),
+                "vacation_pay_method": emp.vacation_pay_method,
+                "vacation_pay_percent": f(emp.vacation_pay_percent),
                 "birth_date": (bd.isoformat() if bd else None) if show_birth_date else None}
 
     # ── Facts from the database ──────────────────────────────────────────────────
@@ -254,9 +265,10 @@ class ComplianceService:
             split_eating_agreement=bool(emp.split_eating_agreement), short_rest_agreement=bool(emp.short_rest_agreement))
 
     @staticmethod
-    def work_facts(user_id, comp_id, lo, hi):
+    def work_facts(user_id, comp_id, lo, hi, mark_premium=True):
         """Finished time entries for this employer overlapping [lo, hi). Hours at every store of
-        the same employer count together (ESA Policy Manual, Part VIII)."""
+        the same employer count together (ESA Policy Manual, Part VIII). Entries worked on an
+        Ontario public holiday and paid at premium are marked (ESA s. 31; services/holiday_service)."""
         from models import Company
         rates = {e.location_id: e.hourly_rate for e in
                  Employment.query.filter_by(user_id=user_id, comp_id=comp_id).all()}
@@ -284,6 +296,12 @@ class ComplianceService:
                                 breaks=tuple(breaks), shift_id=t.shift_id,
                                 location_id=loc.loc_id if loc else None,
                                 hourly_rate=rates.get(loc.loc_id) if loc else None))
+        if mark_premium and out:
+            from dataclasses import replace as _replace
+            from services.holiday_service import HolidayService
+            ids = HolidayService().premium_entry_ids(user_id, comp_id, out)
+            if ids:
+                out = [_replace(f, premium=True) if f.entry_id in ids else f for f in out]
         return out
 
     @staticmethod
