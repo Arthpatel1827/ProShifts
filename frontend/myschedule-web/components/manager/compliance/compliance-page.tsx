@@ -376,6 +376,19 @@ function ClassificationForm({ initial, onSaved }: { initial: Classification; onS
                 <Field label="Agreed daily hours (over 8)" htmlFor="dha"><Input id="dha" type="number" min={8} max={24} step={0.5} value={v.daily_hours_agreement ?? ""} onChange={(e) => set("daily_hours_agreement", e.target.value ? Number(e.target.value) : null)} /></Field>
                 <Field label="Agreed weekly hours (over 48)" htmlFor="wha"><Input id="wha" type="number" min={48} max={168} value={v.weekly_hours_agreement ?? ""} onChange={(e) => set("weekly_hours_agreement", e.target.value ? Number(e.target.value) : null)} /></Field>
             </div>
+            <div className="grid grid-cols-2 gap-3">
+                <Field label="Vacation pay is paid" htmlFor="vpm" hint="Used for public holiday pay; never assumed">
+                    <Select id="vpm" value={v.vacation_pay_method ?? ""} onChange={(e) => set("vacation_pay_method", (e.target.value || null) as Classification["vacation_pay_method"])}>
+                        <option value="">Not recorded</option>
+                        <option value="each_pay">With each pay (percentage)</option>
+                        <option value="when_taken">When vacation is taken</option>
+                    </Select>
+                </Field>
+                <Field label="Vacation pay %" htmlFor="vpp" hint="At least 4% (6% after 5 years)">
+                    <Input id="vpp" type="number" min={4} max={20} step={0.01} disabled={v.vacation_pay_method !== "each_pay"}
+                           value={v.vacation_pay_percent ?? ""} onChange={(e) => set("vacation_pay_percent", e.target.value ? Number(e.target.value) : null)} />
+                </Field>
+            </div>
             <Field label="Birth date (minimum age and student rate checks)" htmlFor="bd"><Input id="bd" type="date" value={v.birth_date ?? ""} onChange={(e) => set("birth_date", e.target.value || null)} /></Field>
             {([["is_student", "Student (student minimum wage may apply)"], ["split_eating_agreement", "Agreed to split the eating period into two"],
                ["short_rest_agreement", "Agreed to less than 8 hours between shifts"],

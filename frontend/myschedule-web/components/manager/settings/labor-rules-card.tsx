@@ -43,7 +43,8 @@ function Form({ initial, readOnly, onSaved, locationId }: { initial: LaborPolicy
         try {
             const saved = await saveLaborPolicy(locationId, {
                 week_start_day: p.week_start_day, regular_workday_hours: p.regular_workday_hours, workplace_type: p.workplace_type,
-                pay_frequency: p.pay_frequency, pay_period_anchor: p.pay_period_anchor, ...a,
+                pay_frequency: p.pay_frequency, pay_period_anchor: p.pay_period_anchor,
+                holiday_history_start: p.holiday_history_start, ...a,
             });
             onSaved(saved);
             toast.success("Labor rules saved");
@@ -100,6 +101,10 @@ function Form({ initial, readOnly, onSaved, locationId }: { initial: LaborPolicy
                 </Field>
                 <Field label="A period starts on" htmlFor="lr-anchor" hint="Any first day of a period">
                     <Input id="lr-anchor" type="date" value={p.pay_period_anchor ?? ""} disabled={readOnly} onChange={(e) => setP({ ...p, pay_period_anchor: e.target.value || null })} />
+                </Field>
+                <Field label="ProShifts holds complete pay records from" htmlFor="lr-history"
+                       hint="Public holiday pay looks back 4 weeks; earlier dates need verified records from your payroll provider">
+                    <Input id="lr-history" type="date" value={p.holiday_history_start ?? ""} disabled={readOnly} onChange={(e) => setP({ ...p, holiday_history_start: e.target.value || null })} />
                 </Field>
             </div>
             <FormError message={error} />

@@ -28,6 +28,8 @@ export type LaborPolicy = {
     rounding_note: string | null;
     pay_frequency: "weekly" | "biweekly";
     pay_period_anchor: string | null;
+    /** From this date ProShifts holds complete time and pay records (public holiday lookback). */
+    holiday_history_start: string | null;
 };
 
 export type Classification = {
@@ -50,6 +52,9 @@ export type Classification = {
     duties_test: string | null;
     /** Shown instead of the birth date to supervisors. */
     is_minor: boolean | null;
+    /** How vacation pay is paid (public holiday pay lookback); null = not recorded yet. */
+    vacation_pay_method?: "each_pay" | "when_taken" | null;
+    vacation_pay_percent?: number | null;
     duties_confirmed?: boolean;
     duties_basis?: string;
 };
@@ -81,7 +86,7 @@ export type HoursRow = {
 
 export type PeriodSummary = {
     timesheets: number; approved: number; awaiting_approval: number; with_exceptions: number;
-    incomplete: number; worked_hours: number; overtime_hours: number;
+    incomplete: number; worked_hours: number; overtime_hours: number; holiday_review?: number;
 };
 
 export type PayPeriod = {
@@ -112,7 +117,127 @@ export type Timesheet = {
     rest_break_minutes: number; missing_punches: { entry_id: number; clock_in: string }[];
     manager_corrections: number; system_adjustments: number; open_exceptions: number;
     compliance_findings: Finding[]; unresolved_compliance: number; approved: boolean; approved_at: string | null;
-    entries: { entry_id: number; date: string; clock_in: string; clock_out: string; worked_hours: number; overtime_hours: number; auto_punched_out: boolean; corrected: boolean }[];
+    entries: { entry_id: number; date: string; clock_in: string; clock_out: string; worked_hours: number; overtime_hours: number;
+               auto_punched_out: boolean; corrected: boolean; premium_hours?: number; holiday?: string | null;
+               regular_wages?: string | null; overtime_pay?: string | null; premium_pay?: string | null }[];
+    premium_hours?: number;
+    regular_pay?: string | null; overtime_pay?: string | null; premium_pay?: string | null;
+    holiday_pay?: string; total_pay?: string | null;
+    holidays?: HolidayItem[]; holiday_blockers?: string[];
+};
+
+// ── Public holidays (ESA Part X) ────────────────────────────────────────────────
+export type HolidayStatus = "ready" | "needs_review" | "preview" | "not_owed" | "resolved_external" | "upcoming";
+
+export type Lookback = {
+    window_start: string; window_end: string; status: "final" | "preview" | "incomplete" | "future";
+    regular_wages: string | null; vacation_pay: string | null; amount: string | null; formula: string | null;
+    issues: string[]; preview_days: string[]; verified_zero_days?: number; note?: string;
+    sources: { kind: string; reference?: string; dates?: string; date?: string; regular_wages?: string | null; vacation_pay?: string | null }[];
+};
+
+export type HolidayFacts = {
+    ordinary_working_day?: boolean | null; on_vacation?: boolean | null; leave_or_layoff?: boolean;
+    part_x_exempt?: boolean; exemption_basis?: string; room_and_board?: boolean;
+    work_arrangement?: "none" | "required" | "agreed" | null;
+    work_agreement_date?: string | null; work_agreement_ref?: string;
+    compensation?: "premium" | "substitute" | null;
+    premium_agreement_date?: string | null; premium_agreement_ref?: string;
+    pay_instead_agreement_date?: string | null; pay_instead_agreement_ref?: string;
+    qualification?: "met" | "reasonable_cause" | "failed" | null;
+    holiday_work?: "completed" | "reasonable_cause" | "no_reasonable_cause" | null;
+    note?: string;
+};
+
+export type HolidayEntitlement = {
+    ent_id: number; user_id: number; name: string; pay_location_id: number;
+    holiday_date: string; holiday_name: string; status: HolidayStatus;
+    facts: HolidayFacts;
+    evidence: {
+        worked_minutes_on_holiday: number; scheduled_minutes_on_holiday: number; open_entries_on_holiday: number[];
+        last_first: "met" | "pending" | "unclear" | "none"; same_weekday_last_4_weeks: number;
+        suggested_ordinary_working_day: boolean;
+        last_first_detail: { last_before?: string | null; last_before_result?: string; last_before_note?: string;
+                             first_after?: string | null; first_after_result?: string; first_after_note?: string };
+    };
+    decision: { status: string; path: string | null; label: string; legal_basis: string; holiday_pay: boolean;
+                substitute: boolean; premium_hours: boolean; regular_hours: boolean; missing: string[]; notes: string[] };
+    decided_by: number | null; decided_at: string | null;
+    holiday_component: { kind: string; pay_date: string; lookback: Lookback; holiday_pay: string | null; status: string } | null;
+    substitute_component: {
+        kind: string; substitute_date: string | null; deadline: string; statement_given_on: string | null;
+        extension_agreement_date: string | null; status_label?: string; pay_date?: string | null; holiday_pay?: string | null;
+        status?: string; lookback?: Lookback; termination?: boolean;
+    } | null;
+    external: { amount: string; reference: string; by: number; at: string } | null;
+    premium_note?: string; regular_note?: string;
+    actions: string[]; flags: string[];
+    frozen: Record<string, { period_id: number; holiday_pay: string | null; frozen_at: string }> | null;
+    holiday_period_id: number | null; substitute_period_id: number | null;
+    history: { action: string; by?: number; at: string; [k: string]: unknown }[];
+};
+
+export type HolidayItem = HolidayEntitlement & {
+    payable: { part: "holiday" | "substitute"; pay_date: string | null; holiday_pay: string | null; status: string;
+               window_start: string | null; window_end: string | null; formula: string | null; already_paid_in_period: number | null }[];
+    pays_here: boolean; worked_here: boolean;
+};
+
+export type EarningsRecord = {
+    record_id: number; user_id: number; kind: "earnings" | "vacation_pay"; start_date: string; end_date: string;
+    regular_wages: string | null; vacation_pay: string; external_reference: string; note: string | null;
+    recorded_by: number; recorded_at: string; voided_at: string | null; void_reason: string | null;
+};
+
+export async function listHolidays(locationId: number, start?: string, end?: string) {
+    return api.get<{ holidays: { holiday_date: string; holiday_name: string; employees: HolidayEntitlement[];
+                                 summary: Record<HolidayStatus, number> }[];
+                     outstanding_substitutes: HolidayEntitlement[]; can_decide: boolean; can_record_earnings: boolean }>(
+        `/compliance/holidays${qs({ location_id: locationId, start, end })}`);
+}
+
+export async function getHoliday(entId: number) {
+    return api.get<HolidayEntitlement>(`/compliance/holidays/${entId}`);
+}
+
+export async function saveHolidayDecision(entId: number, facts: HolidayFacts) {
+    return api.put<HolidayEntitlement>(`/compliance/holidays/${entId}/decision`, facts);
+}
+
+export async function saveHolidaySubstitute(entId: number, body: { substitute_date?: string | null; statement_given_on?: string | null;
+                                                                     extension_agreement_date?: string | null; extension_agreement_ref?: string }) {
+    return api.put<HolidayEntitlement>(`/compliance/holidays/${entId}/substitute`, body);
+}
+
+export async function saveHolidayExternal(entId: number, amount: string | null, reference?: string) {
+    return api.put<HolidayEntitlement>(`/compliance/holidays/${entId}/external`, { amount, reference });
+}
+
+export function holidayStatementUrl(entId: number) {
+    return `/api/proxy/compliance/holidays/${entId}/statement`;
+}
+
+export async function listEarningsRecords(locationId: number, userId: number) {
+    const res = await api.get<{ records: EarningsRecord[] }>(`/compliance/holiday-earnings${qs({ location_id: locationId, user_id: userId })}`);
+    return res.records;
+}
+
+export async function addEarningsRecord(locationId: number, body: { user_id: number; kind: "earnings" | "vacation_pay"; start_date: string; end_date: string;
+                                                                    regular_wages?: string | null; vacation_pay: string; external_reference: string; note?: string }) {
+    return api.post<EarningsRecord>("/compliance/holiday-earnings", { location_id: locationId, ...body });
+}
+
+export async function voidEarningsRecord(recordId: number, reason: string) {
+    return api.post<EarningsRecord>(`/compliance/holiday-earnings/${recordId}/void`, { reason });
+}
+
+export const HOLIDAY_STATUS: Record<HolidayStatus, { label: string; tone: "success" | "warning" | "danger" | "neutral" | "info" }> = {
+    ready: { label: "Ready", tone: "success" },
+    needs_review: { label: "Needs review", tone: "danger" },
+    preview: { label: "Preview", tone: "warning" },
+    not_owed: { label: "Not owed", tone: "neutral" },
+    resolved_external: { label: "Payroll provider", tone: "info" },
+    upcoming: { label: "Upcoming", tone: "info" },
 };
 
 export async function getComplianceDashboard(locationId: number) {
