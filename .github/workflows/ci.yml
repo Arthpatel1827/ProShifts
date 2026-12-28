@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    # feature/m7-public-holiday-pay: isolated CI for the unmerged M7 branch
-    # (owner-authorized Dec 28, 2026). No job here deploys or pushes images.
-    branches: [main, feature/m7-public-holiday-pay]
+    branches: [main]
   pull_request:
 
 concurrency:
