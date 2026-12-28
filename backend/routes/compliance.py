@@ -246,7 +246,8 @@ def holiday_external(ent_id):
 @jwt_required()
 def holiday_statement(ent_id):
     try:
-        html = holidays.statement_html(caller_user_id=_me(), ent_id=ent_id)
+        html = holidays.statement_html(caller_user_id=_me(), ent_id=ent_id,
+                                       version=request.args.get("version", type=int))
     except PermissionError as e:
         return jsonify({"error": str(e)}), 403
     except LookupError as e:

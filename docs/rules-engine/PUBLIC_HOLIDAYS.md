@@ -184,6 +184,29 @@ Migration `h4c5d6e7f8a9` (revises `g3b4c5d6e7f8`) adds `payroll_store_assignment
 `holiday_entitlement.external_pay_date` / `external_hours_treatment`. Rollback:
 `flask --app app.py db downgrade g3b4c5d6e7f8`.
 
+## M7.1 follow-up corrections (second review, Dec 28, 2026)
+
+Regression tests: `backend/tests/test_m71_followup.py`.
+
+- **R9 premium rounding.** A premium entry is paid on max(actual, payable) minutes, never fewer than
+  actually worked. Timesheet rows show `actual_minutes`, `payable_minutes` and `premium_minutes`.
+- **R10 backdated payroll store.** A primary-payroll-store change dated before a punch with no shift
+  that is already in an approved timesheet (any store) is refused. A punch approved at one store is
+  never listed at another.
+- **R11 settled periods.** A payment whose natural pay period is closed, or already approved for that
+  employee without it, is carried forward to the next open period. It is marked `carried_from` and
+  "carried from …" in the CSV, and is never dropped or added to an approved snapshot. A change aimed at
+  a closed period needs an owner or GM. Closing creates every covered person's holiday rows, then
+  revalidates all money and hours against each approval and rechecks blockers that appeared since.
+- **R12 roles vs employment.** Everyone with an employment record is covered, whatever their app role.
+  Someone recorded only as an owner gets the question "employee of this business?"
+  (`is_employee`); no means `NOT_AN_EMPLOYEE`, and unknown means review.
+- **R13 statements.** A recorded delivery stores the statement exactly as given (version, SHA-256,
+  substitute date, delivery date). `GET …/statement?version=N` returns it unchanged. Anything not
+  delivered is returned as a marked DRAFT.
+- **Product decisions (Dec 28).** Previews during a period; final approval only after the period's
+  last day in store time. The demo tool's start dates now precede its generated punches.
+
 ## Known limits
 
 - Overtime averaging and time off in lieu interact with holidays; neither is supported.

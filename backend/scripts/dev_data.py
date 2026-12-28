@@ -26,7 +26,7 @@ import argparse
 import getpass
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 MIN_PASSWORD = 8
 DEMO_DOMAIN = "example.test"          # reserved (RFC 2606): no real mailbox can exist here
@@ -170,6 +170,9 @@ def _populate_store(comp_id, loc_id, owner_id, staff, password, today=None, now=
     # 2. Staff: verified accounts, one employment each, custom roles where needed.
     roles = {r.name: r for r in Role.query.filter_by(location_id=loc_id).all()}
     people = {}
+    # Start dates well before the oldest generated punch (last week), so the demo never shows hours
+    # worked before someone was hired.
+    hired = (today or date.today()) - timedelta(days=90)
     for name, role_name, rate, emp_type, max_hours, *_ in staff:
         if role_name not in roles:
             roles[role_name] = Role(name=role_name, location_id=loc_id, is_system=False,
@@ -181,7 +184,7 @@ def _populate_store(comp_id, loc_id, owner_id, staff, password, today=None, now=
         db.session.add(user)
         db.session.flush()
         emp = Employment(user_id=user.user_id, comp_id=comp_id, location_id=loc_id,
-                         role_id=roles[role_name].role_id, status="active",
+                         role_id=roles[role_name].role_id, status="active", start_date=hired,
                          hourly_rate=rate, employment_type=emp_type, max_hours_week=max_hours)
         db.session.add(emp)
         db.session.flush()
@@ -194,11 +197,14 @@ def _populate_store(comp_id, loc_id, owner_id, staff, password, today=None, now=
             db.session.add(roles[role_name])
             db.session.flush()
         emp = Employment(user_id=user_id, comp_id=comp_id, location_id=loc_id,
-                         role_id=roles[role_name].role_id, status="active",
+                         role_id=roles[role_name].role_id, status="active", start_date=hired,
                          employment_type="part_time", max_hours_week=8)
         db.session.add(emp)
         db.session.flush()
         people[user_id] = (user_id, emp.emp_id, roles[role_name].role_id)
+    for e in Employment.query.filter_by(comp_id=comp_id).all():      # the owner's too
+        if e.start_date is None or e.start_date > hired:
+            e.start_date = hired
     db.session.commit()
     # (key, start, end, days) for every person who works here
     schedule = [(x[0], x[5], x[6], x[7]) for x in staff] + [(f[0], f[2], f[3], f[4]) for f in floaters]

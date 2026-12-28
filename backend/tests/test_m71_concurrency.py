@@ -173,7 +173,7 @@ def test_simultaneous_first_views_create_one_entitlement_each(app, hw):
     with app.app_context():
         rows = HolidayEntitlement.query.all()
         keys = [(r.user_id, r.holiday_date) for r in rows]
-        assert len(keys) == len(set(keys)) and len(keys) == 3 * 3     # 3 covered people x 3 holidays
+        assert len(keys) == len(set(keys)) and len(keys) == 4 * 3     # 4 covered people (owner too, R12) x 3
 
 
 def test_two_stores_approve_the_same_holiday_at_once(app, hw, monkeypatch):

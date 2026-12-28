@@ -86,6 +86,8 @@ def decide(w, ent_id, who=None, **facts):
 MET = "Worked the last and first scheduled days (payroll records)"
 DAY_OFF = dict(ordinary_working_day=True, on_vacation=False, work_arrangement="none", qualification="met", note=MET)
 NON_WORKING = dict(ordinary_working_day=False, on_vacation=False, work_arrangement="none", qualification="met", note=MET)
+# M7.1 follow-up (R12): the owner is covered; whether they are an employee is recorded, not assumed.
+OWNER_NOT_EMPLOYEE = dict(is_employee=False, note="Owner-director, not employed or paid wages (synthetic)")
 
 
 def xmas_boxing_non_working(app, w, user=None):
@@ -203,6 +205,7 @@ def test_h02_new_years_day_off_with_no_shift_still_paid_and_listed(app, hw):
     # A no-shift holiday payment must be approved before the period can close
     for other in (w.staff_a2, w.manager_a):                 # every covered employee is decided
         decide(w, ent(app, w, NYD, other), **NON_WORKING)
+    decide(w, ent(app, w, NYD, w.owner_a), **OWNER_NOT_EMPLOYEE)
     r = w.client.post(f"/compliance/pay-periods/{pid}/close", headers=w.headers(w.owner_a))
     assert r.status_code == 400 and "Sam Staff" in r.get_json()["error"]
     approve(w, pid)
@@ -712,6 +715,7 @@ def test_closed_period_export_unchanged_and_reconciles(app, hw):
     assert r.status_code == 400 and "Ria Barista" in r.get_json()["error"]
     for other in (w.staff_a2, w.manager_a):                 # non-working days for them: substitute later
         decide(w, ent(app, w, NYD, other), **NON_WORKING)
+    decide(w, ent(app, w, NYD, w.owner_a), **OWNER_NOT_EMPLOYEE)
     r = w.client.post(f"/compliance/pay-periods/{pid}/close", headers=w.headers(w.owner_a))
     assert r.status_code == 200, r.get_json()
     csv1 = w.client.get(f"/compliance/pay-periods/{pid}/export.csv", headers=w.headers(w.owner_a)).get_data(as_text=True)

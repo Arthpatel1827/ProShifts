@@ -38,11 +38,11 @@ from utils.roles import APPROVER_ROLES, OWNER_ROLES
 
 compliance = ComplianceService()
 ZERO = Decimal("0")
-FACT_KEYS = ("ordinary_working_day", "on_vacation", "leave_or_layoff", "part_x_exempt", "exemption_basis",
+FACT_KEYS = ("is_employee", "ordinary_working_day", "on_vacation", "leave_or_layoff", "part_x_exempt", "exemption_basis",
              "room_and_board", "work_arrangement", "work_agreement_date", "work_agreement_ref", "compensation",
              "premium_agreement_date", "premium_agreement_ref", "pay_instead_agreement_date",
              "pay_instead_agreement_ref", "qualification", "holiday_work", "note")
-BOOL_FACTS = ("ordinary_working_day", "on_vacation", "leave_or_layoff", "part_x_exempt", "room_and_board")
+BOOL_FACTS = ("is_employee", "ordinary_working_day", "on_vacation", "leave_or_layoff", "part_x_exempt", "room_and_board")
 DATE_FACTS = ("work_agreement_date", "premium_agreement_date", "pay_instead_agreement_date")
 CHOICES = {"work_arrangement": ("none", "required", "agreed", None), "compensation": ("premium", "substitute", None),
            "qualification": ("met", "reasonable_cause", "failed", None),
@@ -50,7 +50,9 @@ CHOICES = {"work_arrangement": ("none", "required", "agreed", None), "compensati
 VACATION_METHODS = ("each_pay", "when_taken")
 HOURS_TREATMENTS = ("premium", "regular")
 RULE_VERSION = "ON-PartX 2026-12-28 (M7.1)"
-OWNER_ONLY = ("owner",)            # owners are evaluated when they worked the holiday; GMs always (owner decision)
+# App roles grant permissions; they don't say whether someone is an employee (R12). A person whose
+# app role at a store is "owner" may or may not be employed there, so they are asked about.
+EMPLOYMENT_UNKNOWN_ROLES = ("owner",)
 
 
 class ConflictError(ValueError):
@@ -185,13 +187,12 @@ class HolidayService:
         return HolidayEntitlement.query.filter_by(comp_id=comp_id, user_id=user_id, holiday_date=holiday).first()
 
     def covered(self, location_id, holiday: date):
-        """Everyone with a job at this store on the holiday (part-time, new, no shift and General
-        Managers included), plus anyone who worked the holiday here. Owners only when they worked
-        the holiday here (owner decision, Dec 28)."""
+        """Everyone with an employment record at this store on the holiday, whatever their app role
+        (part-time, new, no shift, General Managers and owners included), plus anyone who worked the
+        holiday here. Whether an owner is an employee is an employment fact, asked in the review (R12)."""
         loc = Location.query.get(location_id)
         users = {e.user_id for e in Employment.query.filter(Employment.location_id == location_id).all()
-                 if _covers(e, holiday) and (e.status == "active" or (e.end_date and e.end_date >= holiday))
-                 and (e.role.name.lower() if e.role else "") not in OWNER_ONLY}
+                 if _covers(e, holiday) and (e.status == "active" or (e.end_date and e.end_date >= holiday))}
         tz = store_tz(location_id)
         lo, hi = tzu.day_bounds(tz, holiday)
         for t in TimeEntry.query.filter(TimeEntry.clock_in >= lo, TimeEntry.clock_in < hi).all():
@@ -601,6 +602,7 @@ class HolidayService:
                     total += Decimal(fr[part].get("holiday_pay") or 0)
                     continue
                 facts, ev = _parse_facts(e), self.evidence(e, now)
+                ev["employee_status_unknown"] = self._employment_unknown(e)
                 dec = H.decide(e.holiday_date, facts, ev)
                 if dec.status == "needs_review":
                     if part == "holiday":
@@ -628,6 +630,7 @@ class HolidayService:
         now = now or tzu.utc_now()
         facts = _parse_facts(ent)
         ev = self.evidence(ent, now)
+        ev["employee_status_unknown"] = self._employment_unknown(ent)
         decision = H.decide(ent.holiday_date, facts, ev)
         planned = H.plan(ent.holiday_date, facts, ev)
         wsd = compliance.policy_facts(ent.pay_location_id).week_start_day
@@ -708,8 +711,15 @@ class HolidayService:
                 out["flags"].append(f"The {part} pay inputs changed after approval (a correction in the lookback "
                                     "weeks). Reopen and adjust through the normal process.")
         out["holiday_period_id"], out["substitute_period_id"] = ent.holiday_period_id, ent.substitute_period_id
-        out["history"] = ent.history or []
+        out["history"] = [{k: v for k, v in h.items() if k != "document"} for h in (ent.history or [])]
         return out
+
+    @staticmethod
+    def _employment_unknown(ent):
+        """True when the only records say this person's app role is owner: being an employee is
+        then a fact to establish, not something the role answers."""
+        emps = Employment.query.filter_by(user_id=ent.user_id, comp_id=ent.comp_id).all()
+        return bool(emps) and all((e.role.name.lower() if e.role else "") in EMPLOYMENT_UNKNOWN_ROLES for e in emps)
 
     @staticmethod
     def _status(decision, out, ent):
@@ -737,8 +747,9 @@ class HolidayService:
 
     @staticmethod
     def _statements(ent):
-        return [{"substitute_date": h.get("substitute_date"), "given_on": h.get("given_on"), "by": h.get("by"),
-                 "recorded_at": h.get("at"), "superseded": h.get("superseded", False)}
+        return [{"version": h.get("version"), "substitute_date": h.get("substitute_date"), "given_on": h.get("given_on"),
+                 "by": h.get("by"), "recorded_at": h.get("at"), "superseded": h.get("superseded", False),
+                 "sha256": h.get("sha256")}
                 for h in (ent.history or []) if h.get("action") == "statement_given"]
 
     def _substitute(self, ent, wsd, approving, now, emp_end):
@@ -815,15 +826,22 @@ class HolidayService:
             sub_in = inside(ent.substitute_date)
             worked_here = in_period and any(loc == p.location_id for _, loc, _ in
                                             self._company_entries(ent.comp_id, user_id, ent.holiday_date, ent.holiday_date))
-            if not (worked_here or (pays_here and (in_period or sub_in or ext_in or inside(emp_end)))):
+            recent = p.start_date - timedelta(days=120)
+            maybe_carried = pays_here and any(d is not None and recent <= d < p.start_date for d in
+                                              (ent.holiday_date, ent.substitute_date, ent.external_pay_date, emp_end))
+            if not (worked_here or (pays_here and (in_period or sub_in or ext_in or inside(emp_end) or maybe_carried))):
                 continue
             ev = self.evaluate(ent, ctx, now)
             hc, sc = ev["holiday_component"], ev["substitute_component"]
             parts = []
-            if pays_here and hc and inside(tzu.parse_date(hc["pay_date"])):
-                parts.append(("holiday", hc))
-            if pays_here and sc and not sc.get("planned") and sc.get("pay_date") and inside(tzu.parse_date(sc["pay_date"])):
-                parts.append(("substitute", sc))
+            if pays_here and hc:
+                eff, carried = self.effective_pay_date(ent, "holiday", tzu.parse_date(hc["pay_date"]))
+                if inside(eff):
+                    parts.append(("holiday", hc, carried))
+            if pays_here and sc and not sc.get("planned") and sc.get("pay_date"):
+                eff, carried = self.effective_pay_date(ent, "substitute", tzu.parse_date(sc["pay_date"]))
+                if inside(eff):
+                    parts.append(("substitute", sc, carried))
             if not (parts or worked_here or (pays_here and in_period)):
                 continue
             label = f"{ev['name']} — {ev['holiday_name']} {ev['holiday_date']}"
@@ -835,13 +853,14 @@ class HolidayService:
                 elif ev["decision"]["status"] == "needs_review" and ent.external_amount is None:
                     blockers += [f"{label}: {a}" for a in (ev["decision"]["missing"] or ["needs review"])]
             payable = []
-            for part, comp in parts:
+            for part, comp, carried in parts:
                 already = ent.holiday_period_id if part == "holiday" else ent.substitute_period_id
                 lb = comp.get("lookback") or {}
                 payable.append({"part": part, "pay_date": comp.get("pay_date"), "holiday_pay": comp.get("holiday_pay"),
                                 "status": comp.get("status"), "window_start": lb.get("window_start"),
                                 "window_end": lb.get("window_end"), "formula": lb.get("formula") or comp.get("formula"),
                                 "fingerprint": lb.get("fingerprint"), "provider_reference": comp.get("reference"),
+                                "carried_from": carried.isoformat() if carried else None,
                                 "already_paid_in_period": already if already and already != p.period_id else None})
                 if already and already != p.period_id:
                     continue
@@ -858,6 +877,47 @@ class HolidayService:
             items.append({**ev, "payable": payable, "pays_here": pays_here, "worked_here": worked_here,
                           "blockers": blockers})
         return items
+
+    @staticmethod
+    def _settled_period(loc, d, user_id):
+        """The pay period at `loc` containing `d` when it can no longer take a new payment for this
+        employee: closed, or their timesheet in it already approved."""
+        p = PayPeriod.query.filter(PayPeriod.location_id == loc, PayPeriod.start_date <= d,
+                                   PayPeriod.end_date >= d).first()
+        if p and (p.status == "closed" or TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=user_id).first()):
+            return p
+        return None
+
+    def effective_pay_date(self, ent, part, natural):
+        """R11: where a not-yet-frozen payment is actually paid. If its natural pay period is
+        closed, or the employee's timesheet there is already approved without it, it is carried
+        forward to the next period that can take it, never dropped and never added to an
+        approved snapshot. Returns (date, carried_from or None)."""
+        col = "holiday_period_id" if part == "holiday" else "substitute_period_id"
+        if natural is None:
+            return natural, None
+        if getattr(ent, col):
+            frozen = PayPeriod.query.get(getattr(ent, col))
+            if frozen and not (frozen.start_date <= natural <= frozen.end_date) and frozen.location_id == ent.pay_location_id:
+                return frozen.start_date, natural                  # carried, then approved there
+            return natural, None
+        cur = natural
+        for _ in range(120):
+            p = self._settled_period(ent.pay_location_id, cur, ent.user_id)
+            if not p:
+                break
+            cur = p.end_date + timedelta(days=1)
+        return cur, (natural if cur != natural else None)
+
+    def _owner_if_settled(self, caller_user_id, ent, d):
+        """A change aimed at a closed pay period is a late adjustment: owners and GMs only (R11)."""
+        if d is None:
+            return
+        p = PayPeriod.query.filter(PayPeriod.location_id == ent.pay_location_id, PayPeriod.start_date <= d,
+                                   PayPeriod.end_date >= d, PayPeriod.status == "closed").first()
+        if p and _role(_employment_at(caller_user_id, ent.pay_location_id)) not in OWNER_ROLES:
+            raise PermissionError(f"{d} is in a closed pay period ({p.start_date}–{p.end_date}). Only an owner or general "
+                                  "manager can record a late adjustment; it is paid in the next open period.")
 
     def blocking(self, items):
         """Messages that stop approval of this timesheet (per period: see period_items)."""
@@ -1046,7 +1106,8 @@ class HolidayService:
             raise ValueError("The first scheduled day after the holiday hasn't happened yet: the last-and-first rule "
                              "can't be confirmed.")
         # Exceptional decisions need a reason: attendance outcomes, and anything that goes beyond the evidence.
-        exceptional = (new.get("qualification") in ("failed", "reasonable_cause")
+        exceptional = (data.get("is_employee") is False
+                       or new.get("qualification") in ("failed", "reasonable_cause")
                        or new.get("holiday_work") in ("reasonable_cause", "no_reasonable_cause")
                        or (data.get("qualification") == "met" and ev["last_first"] != "met")
                        or (data.get("holiday_work") == "completed"
@@ -1080,6 +1141,8 @@ class HolidayService:
                     raise ValueError(f"{k} must be YYYY-MM-DD")
                 parsed[k] = v
         new_date = parsed.get("substitute_date", old_date)
+        if new_date != old_date:
+            self._owner_if_settled(caller_user_id, ent, new_date)
         if new_date is not None and new_date == ent.holiday_date:
             raise ValueError("The substitute day can't be the holiday itself.")
         given = parsed.get("statement_given_on", old_given)
@@ -1098,8 +1161,13 @@ class HolidayService:
                 if h.get("action") == "statement_given" and not h.get("superseded"):
                     h["superseded"] = True
         if given and (given != old_given or new_date != old_date):
-            hist.append({"action": "statement_given", "substitute_date": _d(new_date), "given_on": _d(given),
-                         "by": caller_user_id, "at": now_iso})
+            # R13: the copy that was given is stored as it was, with a version and a hash; it never
+            # changes, even if the substitute day or the template changes later.
+            version = 1 + sum(1 for h in hist if h.get("action") == "statement_given")
+            doc = self._statement_doc(ent, new_date, given, version)
+            hist.append({"action": "statement_given", "version": version, "substitute_date": _d(new_date),
+                         "given_on": _d(given), "by": caller_user_id, "at": now_iso,
+                         "sha256": hashlib.sha256(doc.encode()).hexdigest(), "document": doc})
         ent.substitute_date, ent.statement_given_on = new_date, given
         if "extension_agreement_date" in parsed:
             ent.extension_agreement_date = parsed["extension_agreement_date"]
@@ -1142,6 +1210,7 @@ class HolidayService:
                 raise ValueError("pay_date must be YYYY-MM-DD")
             if pay_date < ent.holiday_date or pay_date > H.add_months(ent.holiday_date, 12):
                 raise ValueError("pay_date must be on or after the holiday, within 12 months.")
+        self._owner_if_settled(caller_user_id, ent, pay_date or ent.holiday_date)
         treat = data.get("hours_treatment")
         if treat not in (None, "") + HOURS_TREATMENTS:
             raise ValueError("hours_treatment must be premium or regular")
@@ -1154,25 +1223,49 @@ class HolidayService:
         db.session.commit()
         return self.evaluate(ent)
 
-    def statement_html(self, *, caller_user_id, ent_id):
+    def statement_html(self, *, caller_user_id, ent_id, version=None):
+        """The written statement. A delivered copy (by version, or the current one) is returned
+        exactly as stored when it was given; anything else is a marked DRAFT (R13)."""
         ent = self._get(ent_id)
         assert_can_view(caller_user_id, ent.pay_location_id)
+        given = [h for h in (ent.history or []) if h.get("action") == "statement_given" and h.get("document")]
+        if version is not None:
+            hit = next((h for h in given if h.get("version") == version), None)
+            if not hit:
+                raise LookupError("No delivered statement with that version")
+            return hit["document"]
+        current = next((h for h in reversed(given) if not h.get("superseded")
+                        and h.get("substitute_date") == _d(ent.substitute_date)
+                        and h.get("given_on") == _d(ent.statement_given_on)), None)
+        if current:
+            return current["document"]
         if not ent.substitute_date:
             raise ValueError("Set the substitute day first.")
+        return self._statement_doc(ent, ent.substitute_date, None, None)
+
+    def _statement_doc(self, ent, substitute_date, given_on, version):
         loc = Location.query.get(ent.pay_location_id)
         esc = lambda s: (str(s or "")).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")  # noqa: E731
+        if given_on:
+            banner = (f"<p class=\"tag\">Delivered copy, version {version}. Given to the employee on "
+                      f"{given_on:%A %B %d, %Y}. Kept unchanged by ProShifts.</p>")
+            given_row = f"{given_on:%A %B %d, %Y}"
+        else:
+            banner = ("<p class=\"tag draft\">DRAFT: not yet given. Print it, give it to the employee before the "
+                      "holiday, then record the date it was given.</p>")
+            given_row = "<span class=\"line\">&nbsp;</span>"
         return f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Substitute holiday statement</title>
 <style>body{{font:12pt Georgia,serif;max-width:40em;margin:3em auto;line-height:1.5}}td{{padding:.3em 1em .3em 0}}
-.line{{border-bottom:1px solid #000;display:inline-block;min-width:12em}}@media print{{button{{display:none}}}}</style></head>
-<body><h2>Written statement: substitute day for a public holiday</h2>
+.line{{border-bottom:1px solid #000;display:inline-block;min-width:12em}}.tag{{font:10pt sans-serif;padding:.4em .6em;border:1px solid #999}}
+.draft{{border-color:#b45309;color:#b45309}}@media print{{button{{display:none}}}}</style></head>
+<body>{banner}<h2>Written statement: substitute day for a public holiday</h2>
 <p>Under the <i>Employment Standards Act, 2000</i> (Ontario), this statement gives the day substituted for a public holiday.</p>
 <table><tr><td>Employer / store</td><td>{esc(loc.loc_name)}</td></tr>
 <tr><td>Employee</td><td>{esc(_name(ent.user_id))}</td></tr>
 <tr><td>Public holiday</td><td>{esc(ent.holiday_name)}, {ent.holiday_date:%A %B %d, %Y}</td></tr>
-<tr><td>Substitute day off with public holiday pay</td><td><b>{ent.substitute_date:%A %B %d, %Y}</b></td></tr>
-<tr><td>Date this statement was given to the employee</td><td><span class="line">&nbsp;</span></td></tr></table>
-<p>The statement must be given before the public holiday. Printing it does not record delivery: once given, record the
-date in ProShifts.</p><button onclick="print()">Print</button></body></html>"""
+<tr><td>Substitute day off with public holiday pay</td><td><b>{substitute_date:%A %B %d, %Y}</b></td></tr>
+<tr><td>Date this statement was given to the employee</td><td>{given_row}</td></tr></table>
+<p>The statement must be given before the public holiday.</p><button onclick="print()">Print</button></body></html>"""
 
     # ── Primary payroll store (owners and GMs only) ───────────────────────────────────────────
     def _owner_at(self, caller_user_id, location_id):
@@ -1217,6 +1310,25 @@ date in ProShifts.</p><button onclick="print()">Print</button></body></html>"""
             if ent.pay_location_id != pay_loc and self._locked(ent):
                 raise ValueError(f"{ent.holiday_name} {ent.holiday_date} is already in an approved timesheet at "
                                  f"{_loc_name(ent.pay_location_id)}. Start the new store after it, or unapprove first.")
+        # R10: approved ordinary earnings keep the store that approved them. A punch with no shift
+        # follows the primary payroll store, so a change dated before such a punch in an approved
+        # timesheet (at any store of this employer) would move money that is already approved.
+        stores = self.stores_at_employer(comp_id, user_id)
+        for ap, per in (db.session.query(TimesheetApproval, PayPeriod)
+                        .join(PayPeriod, PayPeriod.period_id == TimesheetApproval.period_id)
+                        .filter(TimesheetApproval.user_id == user_id, PayPeriod.location_id.in_(stores),
+                                PayPeriod.end_date >= start).all()):
+            if end and per.start_date > end:
+                continue
+            ids = {r.get("entry_id") for r in (ap.snapshot or {}).get("entries", [])}
+            moved = [t for t in TimeEntry.query.filter(TimeEntry.entry_id.in_(ids or {-1}),
+                                                       TimeEntry.shift_id.is_(None)).all()
+                     if local_day(t, per.location_id) >= start and (end is None or local_day(t, per.location_id) <= end)
+                     and per.location_id != pay_loc]
+            if moved:
+                raise ValueError(f"Hours on {local_day(moved[0], per.location_id)} are in an approved timesheet at "
+                                 f"{_loc_name(per.location_id)} ({per.start_date}–{per.end_date}). Start the new store "
+                                 f"after {per.end_date}, or unapprove that timesheet first.")
         for a in rows:
             if a.effective_from < start and (a.effective_to is None or a.effective_to >= start):
                 a.effective_to = start - timedelta(days=1)
@@ -1369,9 +1481,9 @@ def entry_pay(t: TimeEntry, rate: Decimal, overtime_minutes: float, premium: boo
     pay, premium pay and public holiday pay), overtime pay at 1.5x, premium pay at 1.5x. Premium
     hours include their base wage exactly once. Paid eating periods are paid at the regular rate.
 
-    Rounding (payable times) adjusts the entry's own kind of time (R6): a premium entry's premium
-    minutes; otherwise regular minutes first, then overtime. No amount is ever negative, so a
-    rounding cut can't silently offset premium pay. The treatment is to be confirmed with payroll."""
+    Rounding (payable times): a premium entry is paid on max(actual, payable) minutes, never fewer
+    than actually worked (R9). Other entries: regular minutes first, then overtime, never below
+    zero (R6). Both are to be confirmed with payroll."""
     from rules.engine import work_spans as _ws
     if facts is None:
         loc = entry_store(t)
@@ -1388,8 +1500,11 @@ def entry_pay(t: TimeEntry, rate: Decimal, overtime_minutes: float, premium: boo
         delta = Decimal(str(((pout - pin) - (tzu.as_aware_utc(t.clock_out) - tzu.as_aware_utc(t.clock_in))).total_seconds() / 60))
     rate = Decimal(rate)
     if premium:
+        # R9: the statutory premium (s. 24(2)) is for every hour actually worked. Rounding can add
+        # payable time but never removes premium minutes: max(actual, payable). Pending payroll's
+        # confirmation of the store's rounding policy.
         ot = ZERO
-        prem_min = max(worked + delta, ZERO)
+        prem_min = max(worked, worked + delta)
         reg_min = paid_eating
     else:
         prem_min = ZERO
@@ -1400,6 +1515,7 @@ def entry_pay(t: TimeEntry, rate: Decimal, overtime_minutes: float, premium: boo
             reg_min = ZERO
     sixty = Decimal(60)
     return {"regular_minutes": reg_min, "overtime_minutes": ot, "premium_minutes": prem_min,
+            "actual_minutes": worked, "payable_minutes": worked + paid_eating + delta,
             "regular_wages": H.money(reg_min / sixty * rate),
             "overtime_pay": H.money(ot / sixty * rate * Decimal("1.5")),
             "premium_pay": H.premium_pay(prem_min, rate)}

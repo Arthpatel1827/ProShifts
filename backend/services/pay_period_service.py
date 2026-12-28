@@ -89,11 +89,14 @@ def _holiday_detail(snapshot):
                 # One payment, one reference: the provider's amount replaces the calculation (R1).
                 hours = it["external"].get("hours_treatment")
                 parts.append(f"{label}: PROVIDER {it['external'].get('reference')}"
-                             f"{'; holiday hours ' + hours if hours else ''} -> {pay.get('holiday_pay')}")
+                             f"{'; holiday hours ' + hours if hours else ''}"
+                             f"{'; carried from ' + pay['carried_from'] if pay.get('carried_from') else ''}"
+                             f" -> {pay.get('holiday_pay')}")
                 continue
             how = (it.get("decision") or {}).get("path") or ""
+            carried = f"; carried from {pay['carried_from']}" if pay.get("carried_from") else ""
             parts.append(f"{label}: {how}; {pay.get('window_start')}..{pay.get('window_end')}; "
-                         f"{pay.get('formula') or ''} -> {pay.get('holiday_pay')}")
+                         f"{pay.get('formula') or ''}{carried} -> {pay.get('holiday_pay')}")
     return " | ".join(parts)
 
 class PayPeriodService:
@@ -190,10 +193,13 @@ class PayPeriodService:
         ids |= {t.user_id for t in self._store_entries_q(p.location_id, lo, hi).all()}
         # Holiday pay payable here, even with no shift (ESA Part X)
         from models import HolidayEntitlement
+        # ... including payments carried forward from settled periods (R11): recent dates count too.
+        lo_d = p.start_date - timedelta(days=120)
         ids |= {e.user_id for e in HolidayEntitlement.query.filter(
             HolidayEntitlement.pay_location_id == p.location_id,
-            db.or_(HolidayEntitlement.holiday_date.between(p.start_date, p.end_date),
-                   HolidayEntitlement.substitute_date.between(p.start_date, p.end_date))).all()}
+            db.or_(HolidayEntitlement.holiday_date.between(lo_d, p.end_date),
+                   HolidayEntitlement.substitute_date.between(lo_d, p.end_date),
+                   HolidayEntitlement.external_pay_date.between(lo_d, p.end_date))).all()}
         return sorted(ids)
 
     @staticmethod
@@ -220,7 +226,15 @@ class PayPeriodService:
         from services.holiday_service import shiftless_store
         unassigned = []
         kept = []
+        # R10: a punch already in an approved timesheet at another store is paid there, never again here.
+        approved_elsewhere = set()
+        for ap in (TimesheetApproval.query.join(PayPeriod, PayPeriod.period_id == TimesheetApproval.period_id)
+                   .filter(TimesheetApproval.user_id == user_id, PayPeriod.location_id != loc,
+                           PayPeriod.start_date <= p.end_date, PayPeriod.end_date >= p.start_date).all()):
+            approved_elsewhere |= {r.get("entry_id") for r in (ap.snapshot or {}).get("entries", [])}
         for t in entries:
+            if t.entry_id in approved_elsewhere:
+                continue
             if t.shift_id is None:
                 where, ok = shiftless_store(t)
                 if ok and where != loc:
@@ -282,7 +296,7 @@ class PayPeriodService:
                 pout = tzu.as_aware_utc(t.payable_clock_out or t.clock_out)
                 delta = ((pout - pin) - (tzu.as_aware_utc(t.clock_out) - tzu.as_aware_utc(t.clock_in))).total_seconds() / 60
             payable = worked + paid_eating + delta
-            premium_min = worked if f.premium else 0.0
+            premium_min = max(worked, worked + delta) if f.premium else 0.0      # R9: never below actual
             if f.premium:
                 ot = 0.0
             for k, v in (("worked", worked), ("overtime", ot), ("eating", eating), ("paid_eating", paid_eating),
@@ -302,6 +316,8 @@ class PayPeriodService:
                          "auto_punched_out": bool(t.auto_punched_out), "worked_hours": _h(worked),
                          "overtime_hours": _h(ot), "eating_minutes": round(eating), "rest_minutes": round(rest),
                          "premium_hours": _h(premium_min), "paid_eating_minutes": round(paid_eating),
+                         "actual_minutes": round(worked), "payable_minutes": round(payable),
+                         "premium_minutes": round(premium_min),
                          "holiday": _holiday_name(tzu.as_aware_utc(t.clock_in).astimezone(tz).date()),
                          "regular_wages": str(pay["regular_wages"]) if pay else None,
                          "overtime_pay": str(pay["overtime_pay"]) if pay else None,
@@ -351,6 +367,8 @@ class PayPeriodService:
             reasons.append("Already approved")
         if p.status == "closed":
             reasons.append("This pay period is closed")
+        if tzu.local_today(tz) <= p.end_date:
+            reasons.append(f"The period ends {p.end_date} (store time): this is a preview; final approval opens the day after.")
         if missing:
             reasons.append("A punch has no clock-out")
         for t in unassigned:
@@ -438,6 +456,11 @@ class PayPeriodService:
         _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
         if p.status == "closed":
             raise ValueError("This pay period is closed")
+        # Owner decision (Dec 28): previews during the period, final approval only after its last day
+        # in the store's own time zone.
+        if tzu.local_today(tzu.location_tz_by_id(p.location_id)) <= p.end_date:
+            raise ValueError(f"This pay period ends {p.end_date} (store time). Final approval opens the day after; "
+                             "until then the timesheet is a preview.")
         if user_id == caller_user_id and _role(_employment_at(caller_user_id, p.location_id)) not in OWNER_ROLES:
             raise PermissionError("You can't approve your own timesheet; ask an owner")
         _require_employee(user_id, p.location_id)
@@ -487,6 +510,10 @@ class PayPeriodService:
         today = tzu.local_today(tzu.location_tz_by_id(p.location_id))
         if today <= p.end_date:
             raise ValueError("A pay period can only be closed after its last day")
+        # Every covered person's holidays exist before the check, whether or not anyone opened them
+        # (a GM or owner with no shifts is not in the staff list otherwise).
+        from services.holiday_service import HolidayService
+        HolidayService().ensure_period(p)
         sheets = [self.build_timesheet(p, uid) for uid in self._people(p)]
         # Holiday pay owed with no shift counts too: it must never silently miss the export.
         waiting = [s["name"] for s in sheets
@@ -495,19 +522,32 @@ class PayPeriodService:
                    and not s["approved"]]
         if waiting:
             raise ValueError(f"Approve every timesheet first: {', '.join(n or '?' for n in waiting)}")
-        # R7: holiday pay is revalidated against what was approved. A correction since then (a voided
-        # record, a corrected punch in the lookback weeks) must go through unapprove and re-approve.
-        changed = []
+        # R7 + R11: every approved timesheet is revalidated against what was approved: all money and
+        # hours, and any blocker that appeared since (an open punch, a holiday question). A change
+        # goes through unapprove and approve again; nothing is closed on numbers nobody signed.
+        fields = (("regular_pay", "regular pay", "$"), ("overtime_pay", "overtime pay", "$"),
+                  ("premium_pay", "premium pay", "$"), ("holiday_pay", "holiday pay", "$"),
+                  ("total_pay", "total pay", "$"), ("worked_hours", "worked hours", ""),
+                  ("overtime_hours", "overtime hours", ""), ("premium_hours", "premium hours", ""))
+        changed, blocked = [], []
         for s in sheets:
             if not s["approved"]:
                 continue
             a = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=s["user_id"]).first()
-            before, now_ = a.snapshot.get("holiday_pay"), s["holiday_pay"]
-            if before is not None and Decimal(str(before)) != Decimal(str(now_)):
-                changed.append(f"{s['name']} (approved ${before}, now ${now_})")
+            for key, label, unit in fields:
+                before, now_ = a.snapshot.get(key), s.get(key)
+                if before is None or now_ is None:
+                    continue                                    # approved before the field existed
+                if Decimal(str(before)) != Decimal(str(now_)):
+                    changed.append(f"{s['name']} ({label} approved {unit}{before}, now {unit}{now_})")
+            issues = [b for b in s.get("approval_blockers", []) if b != "Already approved"]
+            if s["missing_punches"] or issues:
+                blocked.append(f"{s['name']}: {(issues or ['a punch has no clock-out'])[0]}")
         if changed:
-            raise ValueError("Holiday pay changed after approval for " + ", ".join(changed) +
+            raise ValueError("These timesheets changed after approval: " + "; ".join(changed) +
                              ". Unapprove and approve those timesheets again before closing.")
+        if blocked:
+            raise ValueError("Resolve what appeared after approval before closing: " + "; ".join(blocked))
         p.status, p.closed_by, p.closed_at = "closed", caller_user_id, datetime.utcnow()
         p.history = (p.history or []) + [{"action": "closed", "by": caller_user_id, "at": p.closed_at.isoformat()}]
         db.session.commit()

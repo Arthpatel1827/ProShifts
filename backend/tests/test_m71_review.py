@@ -81,6 +81,8 @@ def dump_evidence(app, w, name, pid, user_id, csv_text=None, who=None):
 def others_decided(app, w, hd, facts=NON_WORKING):
     for other in (w.staff_a2, w.manager_a):
         decide(w, ent(app, w, hd, other), **facts)
+    # M7.1 follow-up (R12): the owner is covered too; being an employee is recorded, never assumed.
+    decide(w, ent(app, w, hd, w.owner_a), is_employee=False, note="Owner-director, not employed (synthetic)")
 
 
 def vacation_each_pay(app, w, pct="4", user=None):
@@ -559,8 +561,9 @@ def test_r6_negative_rounding_never_offsets_premium_pay(app, hw):
     decide(w, ent(app, w, NYD), ordinary_working_day=True, on_vacation=False, work_arrangement="required",
            compensation="premium", qualification="met", note=MET_NOTE, holiday_work="completed")
     _, ts = sheet(w, NYD)
-    # 475 payable minutes, all premium: 475 / 60 x $20 x 1.5 = $237.50; no negative regular wages
-    assert (ts["regular_pay"], ts["premium_pay"]) == ("0.00", "237.50")
+    # Rounded back 5 min: no negative regular wages. Premium stays on the 480 actual minutes (R9,
+    # follow-up review): 480 / 60 x $20 x 1.5 = $240.00 (M7.1 had accepted $237.50).
+    assert (ts["regular_pay"], ts["premium_pay"]) == ("0.00", "240.00")
     assert all(Decimal(r["regular_wages"]) >= 0 for r in ts["entries"])
 
 

@@ -163,6 +163,8 @@ PATHS = {
     "PREMIUM_ONLY": ("Premium pay only for hours actually worked (failed without reasonable cause)",
                      "ESA s. 27(4), 28(4), 30(4); Part X"),
     "NOT_QUALIFIED": ("No public holiday pay: failed the last-and-first rule without reasonable cause", "ESA s. 26(2)"),
+    "NOT_AN_EMPLOYEE": ("No public holiday pay: not an employee (an owner, shareholder or director without an "
+                        "employment relationship)", "ESA s. 1 \"employee\", s. 3"),
     "NOT_QUALIFIED_S29": ("No substitute day or public holiday pay: failed the last-and-first rule without reasonable cause",
                           "ESA s. 29(4)"),
     "NO_WORK_NO_CAUSE": ("No entitlement: agreed or required holiday shift not worked, without reasonable cause",
@@ -207,6 +209,17 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
     d = Decision(status="needs_review")
     f = facts or {}
     worked = float(evidence.get("worked_minutes_on_holiday") or 0)
+
+    # R12: an app role is a permission, not an employment fact. Someone recorded only as an owner
+    # may be an employee or not; that is established, never assumed.
+    if f.get("is_employee") is False:
+        d.status = "not_owed"
+        return _set(d, "NOT_AN_EMPLOYEE")
+    if f.get("is_employee") is None and evidence.get("employee_status_unknown"):
+        d.missing.append("This person is recorded only as an owner. Are they an employee of this business under the "
+                         "ESA (employed and paid wages for their work), not only an owner, shareholder or director? "
+                         "Record yes or no, with the basis in the note.")
+        return d
 
     if f.get("part_x_exempt"):
         if not (f.get("exemption_basis") or "").strip():
