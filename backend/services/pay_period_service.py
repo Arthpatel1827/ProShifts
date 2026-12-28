@@ -432,11 +432,14 @@ class PayPeriodService:
         if row:
             raise ValueError("Already approved")
         at = tzu.utc_now().replace(tzinfo=None)      # the business clock (also frozen in tests)
-        db.session.add(TimesheetApproval(period_id=period_id, user_id=user_id, approved_by=caller_user_id,
-                                         approved_at=at, snapshot=json.loads(json.dumps(sheet, default=str))))
         from services.holiday_service import HolidayService
-        HolidayService().freeze(p, user_id, sheet["holidays"], at)
         try:
+            # The insert is flushed here, inside the handler: in M7 it was flushed by a query's
+            # autoflush inside freeze(), outside this handler, and a duplicate became an HTTP 500.
+            db.session.add(TimesheetApproval(period_id=period_id, user_id=user_id, approved_by=caller_user_id,
+                                             approved_at=at, snapshot=json.loads(json.dumps(sheet, default=str))))
+            db.session.flush()
+            HolidayService().freeze(p, user_id, sheet["holidays"], at)
             db.session.commit()
         except IntegrityError:
             db.session.rollback()
