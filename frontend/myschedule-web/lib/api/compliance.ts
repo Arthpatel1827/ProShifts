@@ -119,7 +119,7 @@ export type Timesheet = {
     compliance_findings: Finding[]; unresolved_compliance: number; approved: boolean; approved_at: string | null;
     entries: { entry_id: number; date: string; clock_in: string; clock_out: string; worked_hours: number; overtime_hours: number;
                auto_punched_out: boolean; corrected: boolean; premium_hours?: number; holiday?: string | null;
-               regular_wages?: string | null; overtime_pay?: string | null; premium_pay?: string | null }[];
+               regular_wages?: string | null; overtime_pay?: string | null; premium_pay?: string | null; actual_minutes?: number; payable_minutes?: number; premium_minutes?: number }[];
     premium_hours?: number;
     regular_pay?: string | null; overtime_pay?: string | null; premium_pay?: string | null;
     holiday_pay?: string; total_pay?: string | null;
@@ -143,6 +143,7 @@ export type Lookback = {
 };
 
 export type HolidayFacts = {
+    is_employee?: boolean | null;
     ordinary_working_day?: boolean | null; on_vacation?: boolean | null; leave_or_layoff?: boolean;
     part_x_exempt?: boolean; exemption_basis?: string; room_and_board?: boolean;
     work_arrangement?: "none" | "required" | "agreed" | null;
@@ -161,7 +162,7 @@ export type HolidayEntitlement = {
     facts: HolidayFacts;
     evidence: {
         worked_minutes_on_holiday: number; scheduled_minutes_on_holiday: number; open_entries_on_holiday: number[];
-        unassigned_entries_on_holiday?: number[];
+        unassigned_entries_on_holiday?: number[]; employee_status_unknown?: boolean;
         last_first: "met" | "pending" | "unclear" | "unassigned" | "none"; same_weekday_last_4_weeks: number;
         suggested_ordinary_working_day: boolean;
         last_first_detail: { last_before?: string | null; last_before_result?: string; last_before_note?: string;
@@ -180,7 +181,8 @@ export type HolidayEntitlement = {
         kind: string; substitute_date: string | null; deadline: string; statement_given_on: string | null;
         extension_agreement_date: string | null; status_label?: string; pay_date?: string | null; holiday_pay?: string | null;
         status?: string; lookback?: Lookback; termination?: boolean; planned?: boolean; note?: string;
-        statements?: { substitute_date: string | null; given_on: string | null; by: number; recorded_at: string; superseded: boolean }[];
+        statements?: { version: number | null; substitute_date: string | null; given_on: string | null; by: number;
+                       recorded_at: string; superseded: boolean; sha256: string | null }[];
     } | null;
     external: { amount: string; reference: string; pay_date: string; hours_treatment: "premium" | "regular" | null;
                 by: number; at: string } | null;
@@ -194,7 +196,7 @@ export type HolidayEntitlement = {
 export type HolidayItem = HolidayEntitlement & {
     payable: { part: "holiday" | "substitute"; pay_date: string | null; holiday_pay: string | null; status: string;
                window_start: string | null; window_end: string | null; formula: string | null; already_paid_in_period: number | null;
-               provider_reference?: string | null }[];
+               provider_reference?: string | null; carried_from?: string | null }[];
     pays_here: boolean; worked_here: boolean; blockers?: string[];
 };
 
@@ -242,8 +244,8 @@ export async function setPayrollStore(locationId: number, body: { user_id: numbe
     return api.post<PayrollStoreAssignment>("/compliance/payroll-stores", { location_id: locationId, ...body });
 }
 
-export function holidayStatementUrl(entId: number) {
-    return `/api/proxy/compliance/holidays/${entId}/statement`;
+export function holidayStatementUrl(entId: number, version?: number) {
+    return `/api/proxy/compliance/holidays/${entId}/statement${version ? `?version=${version}` : ""}`;
 }
 
 export async function listEarningsRecords(locationId: number, userId: number) {

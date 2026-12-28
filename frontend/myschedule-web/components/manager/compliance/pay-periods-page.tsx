@@ -198,7 +198,7 @@ function TimesheetDialog({ sheet, onClose }: { sheet: Timesheet | null; onClose:
                             {sheet.approval_blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
                     )}
                     <table className="w-full">
-                        <thead className="text-left text-xs text-muted-foreground"><tr><th>Date</th><th>In</th><th>Out</th><th className="text-right">Worked</th><th className="text-right">OT</th></tr></thead>
+                        <thead className="text-left text-xs text-muted-foreground"><tr><th>Date</th><th>In</th><th>Out</th><th className="text-right">Worked</th><th className="text-right" title="Actual minutes worked / payable minutes after rounding">Actual / payable min</th><th className="text-right">OT</th></tr></thead>
                         <tbody>
                             {sheet.entries.map((e) => (
                                 <tr key={e.entry_id} className="border-t border-border">
@@ -206,6 +206,8 @@ function TimesheetDialog({ sheet, onClose }: { sheet: Timesheet | null; onClose:
                                     <td>{new Date(e.clock_in).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</td>
                                     <td>{new Date(e.clock_out).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}{e.auto_punched_out && <Badge tone="danger" className="ml-1">auto</Badge>}{e.corrected && <Badge tone="warning" className="ml-1">corrected</Badge>}</td>
                                     <td className="text-right tabular-nums">{e.worked_hours.toFixed(2)}</td>
+                                    <td className={`text-right tabular-nums ${e.payable_minutes !== undefined && e.payable_minutes !== e.actual_minutes ? "text-warning" : ""}`}>
+                                        {e.actual_minutes ?? "—"} / {e.payable_minutes ?? "—"}</td>
                                     <td className="text-right tabular-nums">{e.overtime_hours.toFixed(2)}</td>
                                 </tr>
                             ))}

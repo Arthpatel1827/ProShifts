@@ -63,6 +63,7 @@ export function PeriodHolidaysCard({ timesheets, onOpen }: { timesheets: Timeshe
                                     <td className="px-4 py-2 text-right tabular-nums font-medium">
                                         {pay ? money(pay.holiday_pay) : it.pays_here ? "—" : <span className="text-xs font-normal text-muted-foreground">paid at {it.pay_location_name}</span>}
                                         {pay && it.status !== "ready" && it.status !== "resolved_external" && <div className="text-xs font-normal text-warning">not final</div>}
+                                        {pay?.carried_from && <div className="text-xs font-normal text-muted-foreground">carried forward from {pay.carried_from}</div>}
                                         {pay?.formula && <div className="text-xs font-normal text-muted-foreground">{pay.formula}</div>}</td>
                                     <td className="px-4 py-2 text-xs">{it.substitute_component ? `${it.substitute_component.status_label ?? ""} ${it.substitute_component.substitute_date ?? ""}` : "—"}</td>
                                     <td className="px-4 py-2 text-right"><Button size="sm" variant="outline" onClick={() => onOpen(it.ent_id)}>Review</Button></td>
@@ -214,6 +215,11 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
 
                     <section className="space-y-3">
                         <p className="text-xs font-semibold uppercase text-muted-foreground">Facts you establish</p>
+                        {ent.evidence.employee_status_unknown && (
+                            <Field label="Employee of this business? (recorded only as an owner)" htmlFor="h-emp" hint="An app role is a permission, not an employment fact. Explain the basis in the note.">
+                                <Select id="h-emp" disabled={ro} value={yesNo(f.is_employee)} onChange={(e) => set("is_employee", fromYesNo(e.target.value))}>
+                                    <option value="">Not decided</option><option value="yes">Yes, employed and paid wages</option><option value="no">No (owner, shareholder or director only)</option></Select></Field>
+                        )}
                         <div className="grid gap-3 sm:grid-cols-3">
                             <Field label="Ordinarily a working day?" htmlFor="h-owd"><Select id="h-owd" disabled={ro} value={yesNo(f.ordinary_working_day)} onChange={(e) => set("ordinary_working_day", fromYesNo(e.target.value))}><option value="">Not decided</option><option value="yes">Yes</option><option value="no">No</option></Select></Field>
                             <Field label="On vacation that day?" htmlFor="h-vac"><Select id="h-vac" disabled={ro} value={yesNo(f.on_vacation)} onChange={(e) => set("on_vacation", fromYesNo(e.target.value))}><option value="">Not decided</option><option value="yes">Yes</option><option value="no">No</option></Select></Field>
@@ -297,11 +303,13 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
                             </div>
                             {!!ent.substitute_component.statements?.length && (
                                 <ul className="text-xs text-muted-foreground">{ent.substitute_component.statements.map((st, i) => (
-                                    <li key={i} className={st.superseded ? "line-through" : ""}>Statement for {st.substitute_date} given {st.given_on}{st.superseded ? " (replaced)" : ""}</li>))}</ul>
+                                    <li key={i}>
+                                        <a className="underline" href={holidayStatementUrl(ent.ent_id, st.version ?? undefined)} target="_blank" rel="noreferrer">Delivered copy v{st.version}</a>
+                                        {": "}for {st.substitute_date}, given {st.given_on}{st.superseded ? " (replaced by a later statement; kept unchanged)" : ""}</li>))}</ul>
                             )}
                             <div className="flex flex-wrap justify-end gap-2">
                                 {ent.substitute_component.substitute_date && (
-                                    <a className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted" href={holidayStatementUrl(ent.ent_id)} target="_blank" rel="noreferrer"><Printer className="size-3" />Printable statement</a>
+                                    <a className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted" href={holidayStatementUrl(ent.ent_id)} target="_blank" rel="noreferrer"><Printer className="size-3" />{ent.substitute_component.statement_given_on ? "Delivered statement" : "Draft statement to print"}</a>
                                 )}
                                 {canDecide && !subFrozen && <Button size="sm" disabled={busy} onClick={() => run(() => saveHolidaySubstitute(ent.ent_id, {
                                     substitute_date: sub.substitute_date || null, statement_given_on: sub.statement_given_on || null,
