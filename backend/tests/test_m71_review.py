@@ -47,6 +47,37 @@ def csv_row(text, user_id):
     return next(r for r in csv.DictReader(io.StringIO(text)) if r["employee_id"] == str(user_id))
 
 
+def dump_evidence(app, w, name, pid, user_id, csv_text=None, who=None):
+    """Report evidence only (env M7_EVIDENCE_DIR): the manager view, the approved snapshot and the
+    CSV row for one employee, with names, emails and references redacted. Synthetic data."""
+    import json
+    import os
+    import re
+    d = os.environ.get("M7_EVIDENCE_DIR")
+    if not d:
+        return
+    ts = w.client.get(f"/compliance/pay-periods/{pid}/timesheets/{user_id}", headers=w.headers(who or w.owner_a)).get_json()
+    keys = ("worked_hours", "regular_hours", "overtime_hours", "premium_hours", "regular_pay", "overtime_pay",
+            "premium_pay", "holiday_pay", "total_pay", "approved", "can_approve", "changed_since_approval")
+    view = {"period": f"{ts['period']['start_date']}..{ts['period']['end_date']}",
+            **{k: ts["timesheet"].get(k) for k in keys},
+            "holidays": [{"holiday": f"{i['holiday_name']} {i['holiday_date']}", "status": i["status"],
+                          "path": i["decision"]["path"], "legal_basis": i["decision"]["legal_basis"],
+                          "payable": [{k: p.get(k) for k in ("part", "pay_date", "holiday_pay", "window_start",
+                                                             "window_end", "formula", "status")} for p in i["payable"]]}
+                         for i in ts["timesheet"]["holidays"]]}
+    with app.app_context():
+        a = TimesheetApproval.query.filter_by(period_id=pid, user_id=user_id).first()
+        snap = ({k: a.snapshot.get(k) for k in keys if k in a.snapshot} | {"approved_at": a.approved_at.isoformat()}) if a else None
+    out = {"manager_view": view, "approved_snapshot": snap}
+    red = lambda x: re.sub(r"PROV-\d+|PAY-REF-\w+|Form #\d+", "[ref]", re.sub(r"[\w.]+@a\.test", "[redacted]", x))  # noqa: E731
+    open(os.path.join(d, f"{name}.json"), "w").write(red(json.dumps(out, indent=2).replace("Sam Staff", "Employee A")))
+    if csv_text:
+        open(os.path.join(d, f"{name}.csv"), "w").write(red(csv_text.replace("Sam Staff", "Employee A")
+                                                                .replace("Ria Barista", "Employee B")
+                                                                .replace("Max Manager", "Employee C")))
+
+
 def others_decided(app, w, hd, facts=NON_WORKING):
     for other in (w.staff_a2, w.manager_a):
         decide(w, ent(app, w, hd, other), **facts)
@@ -119,6 +150,7 @@ def test_r1_provider_amount_no_shift_paid_once_through_close_export_reopen(app, 
     assert r.status_code == 200, r.get_json()
     close(w, pid)
     assert export(w, pid) == csv1
+    dump_evidence(app, w, "r1_provider_weekly", pid, w.staff_a, csv1)
     with app.app_context():
         assert TimesheetApproval.query.filter_by(user_id=w.staff_a).count() == 1
         assert HolidayEntitlement.query.get(ent_id).holiday_period_id == pid
@@ -355,8 +387,10 @@ def test_r4_biweekly_dec14_27_view_and_approval_agree(app, hw):
     for hd in (XMAS, BOXING):
         others_decided(app, w, hd)
     close(w, pid)
-    sam = csv_row(export(w, pid), w.staff_a)
+    text = export(w, pid)
+    sam = csv_row(text, w.staff_a)
     assert (sam["holiday_pay"], sam["total_pay"]) == ("332.80", "1132.80")
+    dump_evidence(app, w, "r4_biweekly_dec14_27", pid, w.staff_a, text)
 
 
 def test_r4_biweekly_dec21_jan3_holiday_pay_in_the_same_approval(app, hw):
@@ -382,8 +416,10 @@ def test_r4_biweekly_dec21_jan3_holiday_pay_in_the_same_approval(app, hw):
     for hd in (XMAS, BOXING, NYD):
         others_decided(app, w, hd)
     close(w, pid)
-    sam = csv_row(export(w, pid), w.staff_a)
+    text = export(w, pid)
+    sam = csv_row(text, w.staff_a)
     assert (sam["holiday_pay"], sam["total_pay"]) == ("499.87", "2099.87")
+    dump_evidence(app, w, "r4_biweekly_dec21_jan3", pid, w.staff_a, text)
 
 
 def test_r4_genuinely_unapproved_earlier_weeks_still_block(app, hw):
@@ -724,3 +760,58 @@ def test_n1_hours_before_the_start_date_are_not_a_verified_zero(app, hw):
     e = decide(w, ent(app, w, NYD), **DAY_OFF)
     assert e["holiday_component"]["holiday_pay"] is None and e["status"] == "needs_review"
     assert any("before the employment start date" in a for a in e["actions"])
+
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Evidence: multi-store (worked at Uptown, paid at Downtown) and a substitute day, end to end.
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def test_m71_multistore_and_substitute_end_to_end(app, hw):
+    w = hw
+    history_from(app, w, date(2026, 12, 28))
+    record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00", ref="PAY-REF-ms")
+    second_store_job(app, w)
+    payroll_store(w, w.loc_a, "2026-01-01")
+    vacation_each_pay(app, w)
+    with app.app_context():
+        mgr_up = w._user("up.mgr@a.test", "Uma Uptown", w.comp_a, w.loc_a2, w._role(w.loc_a2, "Manager"), rate=25)
+        db.session.commit()
+    # Jan 1 worked 8 h at Uptown, required at premium; pay store Downtown
+    punch(app, w.staff_a, shift_only(app, w, NYD, loc=w.loc_a2), t(NYD, 9), t(NYD, 17))
+    nyd = ent(app, w, NYD)
+    decide(w, nyd, ordinary_working_day=True, on_vacation=False, work_arrangement="required", compensation="premium",
+           qualification="met", note=MET_NOTE)
+    pid_up, up = sheet(w, NYD, loc=w.loc_a2, who=mgr_up)
+    pid_down, down = sheet(w, NYD)
+    # Uptown: 8 premium h x $20 x 1.5 = $240.00, no holiday pay. Downtown: ($3,200 + $128) / 20 = $166.40
+    assert (up["premium_pay"], up["holiday_pay"], down["holiday_pay"]) == ("240.00", "0.00", "166.40")
+    approve(w, pid_down)
+    r = w.client.post(f"/compliance/pay-periods/{pid_up}/approve", json={"user_id": w.staff_a}, headers=w.headers(mgr_up))
+    assert r.status_code == 200, r.get_json()
+    others_decided(app, w, NYD)
+    close(w, pid_down)
+    text_down = export(w, pid_down)
+    assert csv_row(text_down, w.staff_a)["holiday_pay"] == "166.40"
+    dump_evidence(app, w, "multistore_downtown_paystore", pid_down, w.staff_a, text_down)
+    dump_evidence(app, w, "multistore_uptown_worked", pid_up, w.staff_a, None, who=mgr_up)
+    # Boxing Day (Sat): non-working day -> substitute Feb 12, statement given before the holiday
+    box = ent(app, w, BOXING)
+    decide(w, box, **NON_WORKING)
+    put(w, f"/compliance/holidays/{box}/substitute", {"substitute_date": "2027-02-12", "statement_given_on": "2026-12-20"})
+    for k in range(4):                      # Jan 11 - Feb 7 at Downtown: Mon-Thu 8 h = $640 a week
+        for dd in range(4):
+            d = date(2027, 1, 11) + timedelta(weeks=k, days=dd)
+            entry(app, w.staff_a, t(d, 9), t(d, 17), shift_loc=w.loc_a, w=w)
+    for k in range(4):
+        pid, _ = sheet(w, date(2027, 1, 11) + timedelta(weeks=k))
+        approve(w, pid)
+    pid_feb, feb = sheet(w, date(2027, 2, 12))
+    # $2,560 + 4% = $102.40 -> ($2,560 + $102.40) / 20 = $133.12, once, in the Feb 8-14 period
+    assert feb["holiday_pay"] == "133.12" and feb["holiday_blockers"] == [], feb["holiday_blockers"]
+    approve(w, pid_feb)
+    close(w, pid_feb)
+    text_feb = export(w, pid_feb)
+    assert csv_row(text_feb, w.staff_a)["holiday_pay"] == "133.12"
+    assert "Boxing Day 2026-12-26 (substitute 2027-02-12)" in csv_row(text_feb, w.staff_a)["holiday_detail"]
+    dump_evidence(app, w, "substitute_feb12_weekly", pid_feb, w.staff_a, text_feb)

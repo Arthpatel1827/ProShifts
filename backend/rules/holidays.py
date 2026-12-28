@@ -313,6 +313,10 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
         # never denied automatically.
         if scheduled > 0 and worked >= scheduled:
             work = "completed"
+        elif scheduled > 0 and evidence.get("holiday_shift_ended") is False:
+            d.missing.append("The holiday shift hasn't happened yet. After it, confirm it was fully worked "
+                             "(or record reasonable cause).")
+            return d
         else:
             d.missing.append("The agreed or required holiday shift was not fully worked "
                              f"({worked / 60:.2f} of {scheduled / 60:.2f} hours). Record whether there was reasonable cause.")

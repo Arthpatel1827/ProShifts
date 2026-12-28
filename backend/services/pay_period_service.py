@@ -319,9 +319,9 @@ class PayPeriodService:
         blockers = hol.blocking(holidays)
         from models import AppUser
         u = AppUser.query.get(user_id)
-        totals = {"regular_pay": str(money["regular"]) if rate is not None else None,
-                  "overtime_pay": str(money["overtime"]) if rate is not None else None,
-                  "premium_pay": str(money["premium"]) if rate is not None else None,
+        totals = {"regular_pay": str(money["regular"].quantize(Decimal("0.01"))) if rate is not None else None,
+                  "overtime_pay": str(money["overtime"].quantize(Decimal("0.01"))) if rate is not None else None,
+                  "premium_pay": str(money["premium"].quantize(Decimal("0.01"))) if rate is not None else None,
                   "holiday_pay": str(holiday_pay.quantize(Decimal("0.01"))),
                   "total_pay": (str((money["regular"] + money["overtime"] + money["premium"] + holiday_pay)
                                     .quantize(Decimal("0.01"))) if rate is not None else None),
@@ -348,9 +348,9 @@ class PayPeriodService:
             "scheduled_hours": _h(scheduled), "worked_hours": _h(tot["worked"]),
             "regular_hours": _h(tot["worked"] - tot["overtime"] - tot["premium"]), "overtime_hours": _h(tot["overtime"]),
             "premium_hours": _h(tot["premium"]),
-            "regular_pay": str(money["regular"]) if rate is not None else None,
-            "overtime_pay": str(money["overtime"]) if rate is not None else None,
-            "premium_pay": str(money["premium"]) if rate is not None else None,
+            "regular_pay": str(money["regular"].quantize(Decimal("0.01"))) if rate is not None else None,
+            "overtime_pay": str(money["overtime"].quantize(Decimal("0.01"))) if rate is not None else None,
+            "premium_pay": str(money["premium"].quantize(Decimal("0.01"))) if rate is not None else None,
             "holiday_pay": str(holiday_pay.quantize(Decimal("0.01"))),
             "total_pay": (str((money["regular"] + money["overtime"] + money["premium"] + holiday_pay).quantize(Decimal("0.01")))
                           if rate is not None else None),

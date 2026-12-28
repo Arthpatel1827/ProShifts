@@ -427,8 +427,8 @@ function EarningsRecords({ locationId, userId, canAdd, onChanged }: { locationId
             )}
             {canAdd && (
                 <div className="grid gap-3 sm:grid-cols-2">
-                    <Field label="Kind" htmlFor="er-kind" className="sm:col-span-2"><Select id="er-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value as "earnings" | "vacation_pay" })}>
-                        <option value="earnings">Wages + vacation pay (before ProShifts&rsquo; records)</option><option value="vacation_pay">Vacation pay only</option></Select></Field>
+                    <Field label="Kind" htmlFor="er-kind" className="sm:col-span-2" hint="Wages + vacation pay: only for dates before ProShifts' records start"><Select id="er-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value as "earnings" | "vacation_pay" })}>
+                        <option value="earnings">Wages + vacation pay</option><option value="vacation_pay">Vacation pay only</option></Select></Field>
                     <Field label="From" htmlFor="er-from"><Input id="er-from" type="date" value={form.start_date} onChange={(e) => setForm({ ...form, start_date: e.target.value })} /></Field>
                     <Field label="To" htmlFor="er-to"><Input id="er-to" type="date" value={form.end_date} onChange={(e) => setForm({ ...form, end_date: e.target.value })} /></Field>
                     {form.kind === "earnings" && <Field label="Regular wages ($)" htmlFor="er-reg"><Input id="er-reg" inputMode="decimal" value={form.regular_wages} onChange={(e) => setForm({ ...form, regular_wages: e.target.value })} /></Field>}
