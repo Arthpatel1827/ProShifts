@@ -9,8 +9,8 @@ import { Badge, Card, CardHeader } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
     addEarningsRecord, getHoliday, HOLIDAY_STATUS, holidayStatementUrl, listEarningsRecords, listHolidays,
-    saveHolidayDecision, saveHolidayExternal, saveHolidaySubstitute, voidEarningsRecord,
-    type EarningsRecord, type HolidayEntitlement, type HolidayFacts, type HolidayItem, type Lookback, type Timesheet,
+    listPayrollStores, saveHolidayDecision, saveHolidayExternal, saveHolidaySubstitute, setPayrollStore, voidEarningsRecord,
+    type HolidayEntitlement, type HolidayFacts, type HolidayItem, type Lookback, type Timesheet,
 } from "@/lib/api/compliance";
 import { useQuery } from "@/lib/hooks/use-query";
 
@@ -60,7 +60,9 @@ export function PeriodHolidaysCard({ timesheets, onOpen }: { timesheets: Timeshe
                                     <td className="px-4 py-2 text-right tabular-nums">{money(lb?.vacation_pay)}</td>
                                     <td className="px-4 py-2 text-right tabular-nums">{(it.evidence.worked_minutes_on_holiday / 60).toFixed(2)}
                                         {it.decision.premium_hours && <div className="text-xs text-muted-foreground">at 1.5×</div>}</td>
-                                    <td className="px-4 py-2 text-right tabular-nums font-medium">{it.external ? money(it.external.amount) : money(pay?.holiday_pay)}
+                                    <td className="px-4 py-2 text-right tabular-nums font-medium">
+                                        {pay ? money(pay.holiday_pay) : it.pays_here ? "—" : <span className="text-xs font-normal text-muted-foreground">paid at {it.pay_location_name}</span>}
+                                        {pay && it.status !== "ready" && it.status !== "resolved_external" && <div className="text-xs font-normal text-warning">not final</div>}
                                         {pay?.formula && <div className="text-xs font-normal text-muted-foreground">{pay.formula}</div>}</td>
                                     <td className="px-4 py-2 text-xs">{it.substitute_component ? `${it.substitute_component.status_label ?? ""} ${it.substitute_component.substitute_date ?? ""}` : "—"}</td>
                                     <td className="px-4 py-2 text-right"><Button size="sm" variant="outline" onClick={() => onOpen(it.ent_id)}>Review</Button></td>
@@ -126,7 +128,7 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
     const [ent, setEnt] = useState<HolidayEntitlement | null>(null);
     const [f, setF] = useState<HolidayFacts>({});
     const [sub, setSub] = useState({ substitute_date: "", statement_given_on: "", extension_agreement_date: "", extension_agreement_ref: "" });
-    const [ext, setExt] = useState({ amount: "", reference: "" });
+    const [ext, setExt] = useState({ amount: "", reference: "", pay_date: "", hours_treatment: "" });
     const [error, setError] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
 
@@ -135,7 +137,9 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
         setF(e.facts);
         setSub({ substitute_date: e.substitute_component?.substitute_date ?? "", statement_given_on: e.substitute_component?.statement_given_on ?? "",
                  extension_agreement_date: e.substitute_component?.extension_agreement_date ?? "", extension_agreement_ref: "" });
-        setExt({ amount: e.external?.amount ?? "", reference: e.external?.reference ?? "" });
+        setExt({ amount: e.external?.amount ?? "", reference: e.external?.reference ?? "",
+                 pay_date: e.external && e.external.pay_date !== e.holiday_date ? e.external.pay_date : "",
+                 hours_treatment: e.external?.hours_treatment ?? "" });
     }
     // The parent remounts this dialog per holiday (key), so state starts empty for each one.
     useEffect(() => {
@@ -156,13 +160,17 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
         }
     }
     const set = <K extends keyof HolidayFacts>(k: K, v: HolidayFacts[K]) => setF((s) => ({ ...s, [k]: v }));
-    const frozen = !!(ent?.holiday_period_id || ent?.substitute_period_id);
+    // Locked once any approved timesheet used this decision (review R7); the substitute day can
+    // still be scheduled and its statement recorded until the substitute-day pay is approved.
+    const frozen = !!(ent?.locked || ent?.holiday_period_id);
+    const subFrozen = !!ent?.substitute_period_id;
     const ro = !canDecide || frozen;
+    const scheduledHrs = (ent?.evidence.scheduled_minutes_on_holiday ?? 0) / 60;
     const ev = ent?.evidence;
     const lf = ev?.last_first_detail;
     type Comp = { title: string; lookback?: Lookback; pay_date?: string | null };
     const comps: Comp[] = [];
-    if (ent?.holiday_component) comps.push({ title: "Public holiday pay", lookback: ent.holiday_component.lookback, pay_date: ent.holiday_component.pay_date });
+    if (ent?.holiday_component?.lookback) comps.push({ title: "Public holiday pay", lookback: ent.holiday_component.lookback, pay_date: ent.holiday_component.pay_date });
     if (ent?.substitute_component?.lookback) comps.push({ title: ent.substitute_component.termination ? "Final-pay payout" : "Substitute day pay",
                                                            lookback: ent.substitute_component.lookback, pay_date: ent.substitute_component.pay_date });
 
@@ -176,8 +184,14 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
                         <HolidayStatusBadge status={ent.status} />
                         {ent.decision.path && <span className="font-medium">{ent.decision.label}</span>}
                         {ent.decision.legal_basis && <span className="text-xs text-muted-foreground">({ent.decision.legal_basis})</span>}
-                        {frozen && <Badge tone="info">Frozen in an approved timesheet</Badge>}
+                        {frozen && <Badge tone="info">Locked by an approved timesheet</Badge>}
                     </div>
+                    {f.work_arrangement === "none" && scheduledHrs > 0 && (
+                        <p className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
+                            <b>Check:</b> {scheduledHrs.toFixed(2)} h are scheduled on the holiday, but work is recorded as &ldquo;Not working&rdquo;.
+                            Fix the schedule or the arrangement. ProShifts doesn&rsquo;t decide eligibility from the schedule.
+                        </p>
+                    )}
                     {(ent.actions.length > 0 || ent.flags.length > 0) && (
                         <ul className="space-y-1 rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
                             {ent.actions.map((a, i) => <li key={`a${i}`}><b>To do:</b> {a}</li>)}
@@ -192,6 +206,7 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
                                 {" "}of {(ev!.scheduled_minutes_on_holiday / 60).toFixed(2)} scheduled</li>
                             <li>Last regularly scheduled day before: {lf?.last_before ?? "none found"} {lf?.last_before_result && `(${lf.last_before_result}: ${lf.last_before_note})`}</li>
                             <li>First regularly scheduled day after: {lf?.first_after ?? "none found"} {lf?.first_after_result && `(${lf.first_after_result}: ${lf.first_after_note})`}</li>
+                            {!!lf?.approved_days_off_skipped?.length && <li>Approved days off skipped (no longer scheduled days): {lf.approved_days_off_skipped.join(", ")}</li>}
                             <li>Worked or scheduled on the same weekday in {ev!.same_weekday_last_4_weeks} of the last 4 weeks
                                 {ev!.suggested_ordinary_working_day ? " — suggests an ordinary working day (confirm below)" : ""}</li>
                         </ul>
@@ -225,7 +240,7 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
                                     <option value="">From punches</option><option value="completed">Fully worked</option><option value="reasonable_cause">Not fully worked: reasonable cause</option><option value="no_reasonable_cause">Not fully worked: no reasonable cause</option></Select></Field>
                             </div>
                         )}
-                        {f.work_arrangement === "none" && f.ordinary_working_day === false && (
+                        {f.work_arrangement === "none" && (f.ordinary_working_day === false || f.on_vacation === true) && (
                             <div className="grid gap-3 sm:grid-cols-2">
                                 <Field label="Agreed to holiday pay instead of a substitute day (date)" htmlFor="h-pid"><Input id="h-pid" type="date" disabled={ro} value={f.pay_instead_agreement_date ?? ""} onChange={(e) => set("pay_instead_agreement_date", e.target.value || null)} /></Field>
                                 <Field label="Agreement reference" htmlFor="h-pir"><Input id="h-pir" disabled={ro} value={f.pay_instead_agreement_ref ?? ""} onChange={(e) => set("pay_instead_agreement_ref", e.target.value)} /></Field>
@@ -260,23 +275,35 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
                             )}
                         </section>
                     ))}
+                    {ent.holiday_component?.kind === "provider" && (
+                        <section className="rounded-md border border-border p-3">
+                            <p className="mb-1 text-xs font-semibold uppercase text-muted-foreground">Public holiday pay · payroll provider · paid with {ent.holiday_component.pay_date}</p>
+                            <p className="font-medium tabular-nums">{money(ent.holiday_component.holiday_pay)} <span className="text-xs font-normal text-muted-foreground">({ent.holiday_component.reference})</span></p>
+                        </section>
+                    )}
                     {ent.premium_note && <p className="text-xs text-muted-foreground">{ent.premium_note}</p>}
                     {ent.regular_note && <p className="text-xs text-muted-foreground">{ent.regular_note}</p>}
 
-                    {ent.decision.substitute && ent.substitute_component && (
+                    {ent.substitute_component && !ent.substitute_component.termination && (
                         <section className="space-y-3 rounded-md border border-border p-3">
-                            <p className="text-xs font-semibold uppercase text-muted-foreground">Substitute day (by {ent.substitute_component.deadline})</p>
+                            <p className="text-xs font-semibold uppercase text-muted-foreground">Substitute day (by {ent.substitute_component.deadline})
+                                {ent.substitute_component.status_label ? ` · ${ent.substitute_component.status_label}` : ""}</p>
+                            {ent.substitute_component.planned && <p className="text-xs text-muted-foreground">{ent.substitute_component.note}</p>}
                             <div className="grid gap-3 sm:grid-cols-2">
-                                <Field label="Substitute day (an ordinary working day)" htmlFor="h-sd"><Input id="h-sd" type="date" disabled={!canDecide} value={sub.substitute_date} onChange={(e) => setSub({ ...sub, substitute_date: e.target.value })} /></Field>
-                                <Field label="Statement actually given on" htmlFor="h-sg" hint="Record after giving it; printing isn't delivery"><Input id="h-sg" type="date" disabled={!canDecide} value={sub.statement_given_on} onChange={(e) => setSub({ ...sub, statement_given_on: e.target.value })} /></Field>
-                                <Field label="12-month extension agreement date (before the holiday)" htmlFor="h-ex"><Input id="h-ex" type="date" disabled={!canDecide} value={sub.extension_agreement_date} onChange={(e) => setSub({ ...sub, extension_agreement_date: e.target.value })} /></Field>
-                                <Field label="Extension agreement reference" htmlFor="h-exr"><Input id="h-exr" disabled={!canDecide} value={sub.extension_agreement_ref} onChange={(e) => setSub({ ...sub, extension_agreement_ref: e.target.value })} /></Field>
+                                <Field label="Substitute day (an ordinary working day)" htmlFor="h-sd"><Input id="h-sd" type="date" disabled={!canDecide || subFrozen} value={sub.substitute_date} onChange={(e) => setSub({ ...sub, substitute_date: e.target.value })} /></Field>
+                                <Field label="Statement actually given on" htmlFor="h-sg" hint="Record after giving it; printing isn't delivery. A new date needs a new statement."><Input id="h-sg" type="date" disabled={!canDecide || subFrozen} value={sub.statement_given_on} onChange={(e) => setSub({ ...sub, statement_given_on: e.target.value })} /></Field>
+                                <Field label="12-month extension agreement date (before the holiday)" htmlFor="h-ex"><Input id="h-ex" type="date" disabled={!canDecide || subFrozen} value={sub.extension_agreement_date} onChange={(e) => setSub({ ...sub, extension_agreement_date: e.target.value })} /></Field>
+                                <Field label="Extension agreement reference" htmlFor="h-exr"><Input id="h-exr" disabled={!canDecide || subFrozen} value={sub.extension_agreement_ref} onChange={(e) => setSub({ ...sub, extension_agreement_ref: e.target.value })} /></Field>
                             </div>
+                            {!!ent.substitute_component.statements?.length && (
+                                <ul className="text-xs text-muted-foreground">{ent.substitute_component.statements.map((st, i) => (
+                                    <li key={i} className={st.superseded ? "line-through" : ""}>Statement for {st.substitute_date} given {st.given_on}{st.superseded ? " (replaced)" : ""}</li>))}</ul>
+                            )}
                             <div className="flex flex-wrap justify-end gap-2">
                                 {ent.substitute_component.substitute_date && (
                                     <a className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted" href={holidayStatementUrl(ent.ent_id)} target="_blank" rel="noreferrer"><Printer className="size-3" />Printable statement</a>
                                 )}
-                                {canDecide && <Button size="sm" disabled={busy} onClick={() => run(() => saveHolidaySubstitute(ent.ent_id, {
+                                {canDecide && !subFrozen && <Button size="sm" disabled={busy} onClick={() => run(() => saveHolidaySubstitute(ent.ent_id, {
                                     substitute_date: sub.substitute_date || null, statement_given_on: sub.statement_given_on || null,
                                     ...(sub.extension_agreement_date ? { extension_agreement_date: sub.extension_agreement_date, extension_agreement_ref: sub.extension_agreement_ref } : {}),
                                 }), "Substitute day saved")}>Save substitute day</Button>}
@@ -286,18 +313,26 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
 
                     {canDecide && (
                         <section className="space-y-2 rounded-md border border-border p-3">
-                            <p className="text-xs font-semibold uppercase text-muted-foreground">Payroll provider&rsquo;s calculation (replaces ProShifts&rsquo; amount)</p>
-                            <div className="grid gap-3 sm:grid-cols-3">
+                            <p className="text-xs font-semibold uppercase text-muted-foreground">Payroll provider&rsquo;s public holiday pay (replaces ProShifts&rsquo; amount)</p>
+                            <p className="text-xs text-muted-foreground">One amount for this holiday, paid once at {ent.pay_location_name ?? "the pay store"}. Hours worked on the holiday are paid as the provider says.</p>
+                            <div className="grid gap-3 sm:grid-cols-2">
                                 <Field label="Amount" htmlFor="h-xa"><Input id="h-xa" inputMode="decimal" disabled={frozen} value={ext.amount} onChange={(e) => setExt({ ...ext, amount: e.target.value })} /></Field>
                                 <Field label="Provider reference" htmlFor="h-xr"><Input id="h-xr" disabled={frozen} value={ext.reference} onChange={(e) => setExt({ ...ext, reference: e.target.value })} /></Field>
-                                <div className="flex items-end gap-2">
-                                    <Button size="sm" variant="outline" disabled={busy || frozen} onClick={() => run(() => saveHolidayExternal(ent.ent_id, ext.amount || null, ext.reference), ext.amount ? "Provider amount recorded" : "Provider amount cleared")}>Save</Button>
-                                </div>
+                                <Field label="Pay with the period containing" htmlFor="h-xd" hint={`Default: the holiday (${ent.holiday_date})`}><Input id="h-xd" type="date" disabled={frozen} value={ext.pay_date} onChange={(e) => setExt({ ...ext, pay_date: e.target.value })} /></Field>
+                                <Field label="Hours worked on the holiday" htmlFor="h-xh"><Select id="h-xh" disabled={frozen} value={ext.hours_treatment} onChange={(e) => setExt({ ...ext, hours_treatment: e.target.value })}>
+                                    <option value="">{ent.evidence.worked_minutes_on_holiday > 0 ? "Choose (hours were worked)" : "None worked"}</option><option value="premium">Premium rate (1.5×)</option><option value="regular">Regular rate</option></Select></Field>
+                            </div>
+                            <div className="flex justify-end">
+                                <Button size="sm" variant="outline" disabled={busy || frozen} onClick={() => run(() => saveHolidayExternal(ent.ent_id, ext.amount || null, ext.reference, ext.pay_date || null,
+                                    (ext.hours_treatment || null) as "premium" | "regular" | null), ext.amount ? "Provider amount recorded" : "Provider amount cleared")}>Save provider amount</Button>
                             </div>
                         </section>
                     )}
 
-                    <EarningsRecords locationId={locationId} userId={ent.user_id} canAdd={canRecordEarnings} onChanged={() => entId && getHoliday(entId).then(load)} />
+                    {canRecordEarnings && <PayrollStore locationId={locationId} ent={ent} onChanged={() => { if (entId) getHoliday(entId).then(load); onChanged(); }} />}
+
+                    <EarningsRecords locationId={ent.pay_location_id} userId={ent.user_id} canAdd={canRecordEarnings}
+                                     onChanged={() => { if (entId) getHoliday(entId).then(load); onChanged(); }} />
 
                     {ent.history.length > 0 && (
                         <details className="text-xs"><summary className="cursor-pointer text-muted-foreground">History ({ent.history.length})</summary>
@@ -313,19 +348,51 @@ export function HolidayDialog({ entId, locationId, canDecide, canRecordEarnings,
     );
 }
 
+function PayrollStore({ locationId, ent, onChanged }: { locationId: number; ent: HolidayEntitlement; onChanged: () => void }) {
+    const q = useQuery(["payroll-stores", locationId, ent.user_id], () => listPayrollStores(locationId, ent.user_id));
+    const [form, setForm] = useState({ pay_location_id: "", effective_from: "" });
+    const [error, setError] = useState<string | null>(null);
+    if (q.error) return <p className="text-xs text-danger">Couldn&rsquo;t load the primary payroll store: {q.error.message}</p>;
+    if (!q.data || q.data.stores.length < 2) return null;            // one store: nothing to choose
+    async function save() {
+        setError(null);
+        try {
+            await setPayrollStore(locationId, { user_id: ent.user_id, pay_location_id: Number(form.pay_location_id), effective_from: form.effective_from });
+            await q.refetch();
+            onChanged();
+        } catch (e) {
+            setError(e instanceof Error ? e.message : "Couldn't save");
+        }
+    }
+    return (
+        <section className="space-y-2 rounded-md border border-border p-3">
+            <p className="text-xs font-semibold uppercase text-muted-foreground">Primary payroll store (works at {q.data.stores.length} stores)</p>
+            {!q.data.assignments.length ? <p className="text-xs text-warning">Not confirmed yet: holiday pay can&rsquo;t be approved until it is.</p> : (
+                <ul className="text-xs">{q.data.assignments.map((a) => (
+                    <li key={a.assign_id}>{a.pay_location_name} from {a.effective_from}{a.effective_to ? ` to ${a.effective_to}` : " onward"}</li>))}</ul>
+            )}
+            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] sm:items-end">
+                <Field label="Store" htmlFor="ps-loc"><Select id="ps-loc" value={form.pay_location_id} onChange={(e) => setForm({ ...form, pay_location_id: e.target.value })}>
+                    <option value="">Choose…</option>{q.data.stores.map((x) => <option key={x.location_id} value={x.location_id}>{x.name}</option>)}</Select></Field>
+                <Field label="From" htmlFor="ps-from"><Input id="ps-from" type="date" value={form.effective_from} onChange={(e) => setForm({ ...form, effective_from: e.target.value })} /></Field>
+                <Button size="sm" variant="outline" disabled={!form.pay_location_id || !form.effective_from} onClick={save}>Save store</Button>
+            </div>
+            <FormError message={error} />
+        </section>
+    );
+}
+
 function EarningsRecords({ locationId, userId, canAdd, onChanged }: { locationId: number; userId: number; canAdd: boolean; onChanged: () => void }) {
-    const [rows, setRows] = useState<EarningsRecord[] | null>(null);
+    const q = useQuery(["holiday-earnings", locationId, userId], () => listEarningsRecords(locationId, userId));
     const [form, setForm] = useState({ kind: "earnings" as "earnings" | "vacation_pay", start_date: "", end_date: "", regular_wages: "", vacation_pay: "", external_reference: "" });
     const [error, setError] = useState<string | null>(null);
-    const reload = () => listEarningsRecords(locationId, userId).then(setRows).catch(() => setRows([]));
-    useEffect(() => { reload(); }, [locationId, userId]); // eslint-disable-line react-hooks/exhaustive-deps
     async function add() {
         setError(null);
         try {
             await addEarningsRecord(locationId, { user_id: userId, ...form, regular_wages: form.kind === "earnings" ? form.regular_wages : null });
             setForm({ ...form, start_date: "", end_date: "", regular_wages: "", vacation_pay: "", external_reference: "" });
-            await reload();
-            onChanged();
+            await q.refetch();
+            onChanged();                 // the holiday, the period card and the timesheets recalculate
         } catch (e) {
             setError(e instanceof Error ? e.message : "Couldn't save");
         }
@@ -335,16 +402,19 @@ function EarningsRecords({ locationId, userId, canAdd, onChanged }: { locationId
         if (!reason) return;
         try {
             await voidEarningsRecord(id, reason);
-            await reload();
+            await q.refetch();
             onChanged();
         } catch (e) {
             setError(e instanceof Error ? e.message : "Couldn't void");
         }
     }
+    const rows = q.data;
     return (
         <section className="space-y-2 rounded-md border border-border p-3">
             <p className="text-xs font-semibold uppercase text-muted-foreground">Verified earnings ProShifts doesn&rsquo;t hold</p>
-            {!rows?.length ? <p className="text-xs text-muted-foreground">None recorded.</p> : (
+            {q.error ? <p className="text-xs text-danger">Couldn&rsquo;t load the records: {q.error.message}</p>
+                : !rows ? <p className="text-xs text-muted-foreground">Loading…</p>
+                : !rows.length ? <p className="text-xs text-muted-foreground">None recorded.</p> : (
                 <ul className="space-y-0.5 text-xs">
                     {rows.map((r) => (
                         <li key={r.record_id} className={r.voided_at ? "text-muted-foreground line-through" : ""}>
@@ -356,15 +426,15 @@ function EarningsRecords({ locationId, userId, canAdd, onChanged }: { locationId
                 </ul>
             )}
             {canAdd && (
-                <div className="grid gap-2 sm:grid-cols-3">
-                    <Select aria-label="Kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value as "earnings" | "vacation_pay" })}>
-                        <option value="earnings">Wages + vacation (pre-ProShifts)</option><option value="vacation_pay">Vacation pay only</option></Select>
-                    <Input aria-label="From" type="date" value={form.start_date} onChange={(e) => setForm({ ...form, start_date: e.target.value })} />
-                    <Input aria-label="To" type="date" value={form.end_date} onChange={(e) => setForm({ ...form, end_date: e.target.value })} />
-                    <Input aria-label="Regular wages" placeholder="Regular wages" disabled={form.kind !== "earnings"} value={form.regular_wages} onChange={(e) => setForm({ ...form, regular_wages: e.target.value })} />
-                    <Input aria-label="Vacation pay" placeholder="Vacation pay" value={form.vacation_pay} onChange={(e) => setForm({ ...form, vacation_pay: e.target.value })} />
-                    <Input aria-label="Payroll reference" placeholder="Payroll reference" value={form.external_reference} onChange={(e) => setForm({ ...form, external_reference: e.target.value })} />
-                    <div className="sm:col-span-3 flex justify-end"><Button size="sm" variant="outline" onClick={add}>Add verified record</Button></div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                    <Field label="Kind" htmlFor="er-kind" className="sm:col-span-2"><Select id="er-kind" value={form.kind} onChange={(e) => setForm({ ...form, kind: e.target.value as "earnings" | "vacation_pay" })}>
+                        <option value="earnings">Wages + vacation pay (before ProShifts&rsquo; records)</option><option value="vacation_pay">Vacation pay only</option></Select></Field>
+                    <Field label="From" htmlFor="er-from"><Input id="er-from" type="date" value={form.start_date} onChange={(e) => setForm({ ...form, start_date: e.target.value })} /></Field>
+                    <Field label="To" htmlFor="er-to"><Input id="er-to" type="date" value={form.end_date} onChange={(e) => setForm({ ...form, end_date: e.target.value })} /></Field>
+                    {form.kind === "earnings" && <Field label="Regular wages ($)" htmlFor="er-reg"><Input id="er-reg" inputMode="decimal" value={form.regular_wages} onChange={(e) => setForm({ ...form, regular_wages: e.target.value })} /></Field>}
+                    <Field label="Vacation pay ($, 0 for a verified zero)" htmlFor="er-vac"><Input id="er-vac" inputMode="decimal" value={form.vacation_pay} onChange={(e) => setForm({ ...form, vacation_pay: e.target.value })} /></Field>
+                    <Field label="Payroll reference" htmlFor="er-ref" className="sm:col-span-2"><Input id="er-ref" value={form.external_reference} onChange={(e) => setForm({ ...form, external_reference: e.target.value })} /></Field>
+                    <div className="flex justify-end sm:col-span-2"><Button size="sm" variant="outline" onClick={add}>Add verified record</Button></div>
                 </div>
             )}
             <FormError message={error} />

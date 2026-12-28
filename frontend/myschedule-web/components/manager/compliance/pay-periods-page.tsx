@@ -113,8 +113,11 @@ export default function PayPeriodsPage() {
                                             <td className="px-4 py-2 text-right tabular-nums">{t.regular_hours.toFixed(2)}</td>
                                             <td className="px-4 py-2 text-right tabular-nums">{t.overtime_hours.toFixed(2)}</td>
                                             <td className="px-4 py-2 text-right tabular-nums font-medium">{t.payable_hours.toFixed(2)}</td>
-                                            <td className="px-4 py-2 text-right tabular-nums">{t.holiday_pay && Number(t.holiday_pay) ? `$${t.holiday_pay}` : "—"}</td>
-                                            <td className="px-4 py-2 text-right tabular-nums">{t.total_pay ? `$${t.total_pay}` : "—"}</td>
+                                            <td className="px-4 py-2 text-right tabular-nums">{t.holiday_pay && Number(t.holiday_pay) ? `$${t.holiday_pay}` : "—"}
+                                                {!!t.holiday_blockers?.length && <div className="text-xs text-warning">+ holiday pay in review</div>}</td>
+                                            <td className="px-4 py-2 text-right tabular-nums">{t.total_pay ? `$${t.total_pay}` : "—"}
+                                                {t.total_pay && !t.approved && !!t.holiday_blockers?.length && <div className="text-xs text-warning" title="Excludes public holiday pay still in review">provisional</div>}
+                                                {t.approved && t.changed_since_approval && <div className="text-xs text-warning" title={`Approved total $${t.approved_totals?.total_pay}`}>approved ${t.approved_totals?.total_pay}</div>}</td>
                                             <td className="px-4 py-2"><Attention t={t} /></td>
                                             <td className="px-4 py-2 text-right">
                                                 {t.approved ? (
@@ -122,9 +125,8 @@ export default function PayPeriodsPage() {
                                                         {!closed && canApprove && <Button size="sm" variant="ghost" onClick={() => act(`u${t.user_id}`, () => unapproveTimesheet(p!.period_id, t.user_id), "Approval removed")}><RotateCcw /></Button>}
                                                     </span>
                                                 ) : !closed && canApprove ? (
-                                                    <Button size="sm" variant="outline" disabled={busy === `a${t.user_id}` || t.missing_punches.length > 0 || !!t.holiday_blockers?.length}
-                                                            title={t.missing_punches.length ? "Fix the missing clock-out first (Timesheets page)"
-                                                                : t.holiday_blockers?.length ? `Public holiday to review: ${t.holiday_blockers[0]}` : undefined}
+                                                    <Button size="sm" variant="outline" disabled={busy === `a${t.user_id}` || t.can_approve === false}
+                                                            title={t.can_approve === false ? (t.approval_blockers ?? [])[0] : undefined}
                                                             onClick={() => act(`a${t.user_id}`, () => approveTimesheet(p!.period_id, t.user_id), `${t.name} approved`)}>
                                                         Approve
                                                     </Button>
@@ -178,9 +180,22 @@ function TimesheetDialog({ sheet, onClose }: { sheet: Timesheet | null; onClose:
                 <div className="space-y-4 text-sm">
                     {sheet.total_pay && (
                         <p className="rounded-md bg-muted/50 px-3 py-2 text-xs tabular-nums">
+                            {sheet.approved ? "Recalculated now: " : sheet.holiday_blockers?.length ? "Provisional: " : ""}
                             Regular ${sheet.regular_pay} · Overtime ${sheet.overtime_pay} · Holiday premium ${sheet.premium_pay} ({sheet.premium_hours ?? 0} h at 1.5×)
                             · Public holiday pay ${sheet.holiday_pay} · <b>Total ${sheet.total_pay}</b>
                         </p>
+                    )}
+                    {sheet.approved && sheet.approved_totals && (
+                        <p className={`rounded-md px-3 py-2 text-xs tabular-nums ${sheet.changed_since_approval ? "border border-warning/40 bg-warning/10" : "bg-muted/50"}`}>
+                            <b>Approved{sheet.approved_at ? ` ${new Date(sheet.approved_at).toLocaleDateString()}` : ""}</b> (what the payroll export uses):
+                            Regular ${sheet.approved_totals.regular_pay ?? "—"} · Overtime ${sheet.approved_totals.overtime_pay ?? "—"} · Premium ${sheet.approved_totals.premium_pay ?? "—"}
+                            · Public holiday pay ${sheet.approved_totals.holiday_pay ?? "—"} · <b>Total ${sheet.approved_totals.total_pay ?? "—"}</b>
+                            {sheet.changed_since_approval && " — the records changed since approval; unapprove and approve again to update it."}
+                        </p>
+                    )}
+                    {!sheet.approved && !!sheet.approval_blockers?.length && (
+                        <ul className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
+                            {sheet.approval_blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
                     )}
                     <table className="w-full">
                         <thead className="text-left text-xs text-muted-foreground"><tr><th>Date</th><th>In</th><th>Out</th><th className="text-right">Worked</th><th className="text-right">OT</th></tr></thead>
