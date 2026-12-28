@@ -119,6 +119,13 @@ Seven columns were added after `scheduled_hours`. Existing columns keep their na
 
 `regular_hours` now excludes premium hours. Exports of periods approved before M7 have blank new columns.
 
+Importer notes (M7.1):
+
+- `total_pay` already includes premium pay, and premium pay includes the base wage for premium hours.
+  Never add base pay for `worked_hours` on top: pay `regular_pay + overtime_pay + premium_pay + holiday_pay`.
+- A blank money column means the period was approved before M7: treat it as "not provided", not zero.
+- A payroll-provider amount appears in `holiday_detail` as `PROVIDER <reference>` and in `holiday_pay`, once.
+
 ## Migration and rollback
 
 - Migration `g3b4c5d6e7f8` (revises `f2a3b4c5d6e7`):
@@ -130,12 +137,60 @@ Seven columns were added after `scheduled_hours`. Existing columns keep their na
   holiday decisions recorded in them, and the three columns.
 - Back up first. Approved timesheet snapshots that include holiday items stay in `timesheet_approval`.
 
+## M7.1 corrections (independent review, Dec 28, 2026)
+
+Regression tests: `backend/tests/test_m71_review.py` (R1–R8) and `test_m71_concurrency.py` (independent
+PostgreSQL sessions). The corrections:
+
+- **R1 provider amounts.** A provider amount is public holiday pay for the holiday, paid once on its pay
+  date (default: the holiday) at the pay store. Hours worked that day need a stated treatment
+  (premium or regular). It is frozen, exported and locked like any other decision.
+- **R2 qualification.** The last-and-first rule applies to s. 29 too (s. 29(4)): non-working days,
+  vacation, pay-instead agreements, and leave or lay-off (about the leave). Approved time off removes a day
+  from the schedule (guide: Lev, George): the rule moves to the scheduled day before or after it. Only
+  a fully worked shift counts automatically; any shortfall goes to the reviewer and is never denied
+  automatically. Nothing is confirmed before it happens, and an exceptional decision needs a note.
+  Booleans are strict.
+- **R3 substitute statements.** The planned arrangement (`rules.holidays.plan`) shows the substitute
+  terms before attendance is known, so the statement can be given before the holiday. A new date
+  clears the recorded delivery; earlier statements are kept in the history. Hours recorded on the
+  substitute day are flagged, and a past date alone doesn't mean the day was taken. A later
+  substitute is reviewed in the period that pays it; it doesn't block the original period.
+- **R4 biweekly payroll.** The timesheet's own days count as "approved together" both in the view and in
+  the approval, so the two agree. That includes holiday pay inside the same approval. The server
+  returns `can_approve` and `approval_blockers`. Days from other unapproved timesheets still block.
+- **R5 vacation pay.** No two active earnings records may overlap, whatever their kind. Percentages
+  apply only to days without a record. No entitlement is created for holidays before hire or before
+  ProShifts' records. At five years of employment, a rate below 6% is flagged (ESA s. 35.2, PIM Part XI).
+- **R6 history and rounding.** Approved snapshots are never repriced at today's rate. Pre-M7 rows (no
+  money fields), null rows and entries added after approval go to review. Rounding adjusts the
+  entry's own kind of time and never makes an amount negative (to be confirmed with payroll).
+  Timesheets show `approved_totals` apart from the recalculation.
+- **R7 immutable approvals.** Approval records the basis of every holiday decision it used, whether pay
+  is due now or later and whichever store. The decision stays locked until that approval is removed. A
+  correction that withdraws an approval releases it. Closing revalidates holiday pay against the
+  approval. Approve, unapprove and close lock the period row. `freeze()` re-reads the holiday rows
+  `FOR UPDATE` and refuses (409) a decision that changed after the sheet was built.
+  `ensure()` inserts in its own transaction (`ON CONFLICT DO NOTHING`), so it never commits the
+  caller's transaction or releases its locks.
+- **R8 coverage and scope.** General Managers are evaluated even with no shifts; owners only when
+  they worked the holiday. A multi-store employee needs an effective-dated primary payroll store
+  (`payroll_store_assignment`, `/compliance/payroll-stores`). Earnings records are visible only to
+  managers and above at the employee's pay store. Non-Ontario stores list no holidays. An employee's
+  own timesheet shows only holiday names, dates, labels and amounts. Unassigned punches, mixed work
+  weeks and other-jurisdiction hours in the lookback are flagged.
+
+Migration `h4c5d6e7f8a9` (revises `g3b4c5d6e7f8`) adds `payroll_store_assignment` and
+`holiday_entitlement.external_pay_date` / `external_hours_treatment`. Rollback:
+`flask --app app.py db downgrade g3b4c5d6e7f8`.
+
 ## Known limits
 
 - Overtime averaging and time off in lieu interact with holidays; neither is supported.
 - Room and board, the s. 14 seasonal rule and tips are routed to the payroll provider.
 - Employer scope is one ProShifts company. Related employers (s. 4) aren't combined.
-- Different work-week start days across stores of one employer: the pay store's week is used.
+- Different work-week start days across stores of one employer are flagged for review, not resolved.
 - Agreement validity is recorded as a date and a reference only.
-- Last-and-first around a substitute day isn't evaluated separately; the reviewer records it.
+- Eligibility is decided once, at the original holiday; the substitute day isn't tested again (s. 29(4)).
+- Partial-day schedule changes are taken from the edited shift; approved time off is whole days only.
 - The weekday-pattern suggestion is a hint, not a decision.

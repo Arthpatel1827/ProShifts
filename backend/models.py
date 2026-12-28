@@ -517,6 +517,10 @@ class HolidayEntitlement(db.Model):
     external_reference = db.Column(Text, nullable=True)
     external_by        = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
     external_at        = db.Column(DateTime, nullable=True)
+    # M7.1: the provider amount is public holiday pay only, paid on this date (default: the holiday)
+    # at the pay store; hours worked on the holiday are paid as the provider says (premium | regular).
+    external_pay_date        = db.Column(Date, nullable=True)
+    external_hours_treatment = db.Column(Text, nullable=True)
     # Frozen when the pay period that pays each part is approved; cleared on unapproval.
     holiday_period_id    = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="SET NULL"), nullable=True)
     substitute_period_id = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="SET NULL"), nullable=True)
@@ -524,6 +528,27 @@ class HolidayEntitlement(db.Model):
     created_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
 
     __table_args__ = (UniqueConstraint("comp_id", "user_id", "holiday_date", name="uq_holiday_entitlement"),)
+
+
+class PayrollStoreAssignment(db.Model):
+    """M7.1: the store whose pay periods carry an employee's public holiday pay, for employees with
+    jobs at more than one store of the same employer. Effective-dated and never deleted: a new
+    assignment ends the one before it, so past holidays keep the store that applied then."""
+    __tablename__ = "payroll_store_assignment"
+
+    assign_id      = db.Column(BigInteger, primary_key=True)
+    comp_id        = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id        = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="RESTRICT"), nullable=False, index=True)
+    location_id    = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="RESTRICT"), nullable=False)
+    effective_from = db.Column(Date, nullable=False)
+    effective_to   = db.Column(Date, nullable=True)
+    note           = db.Column(Text, nullable=True)
+    set_by         = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    set_at         = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("comp_id", "user_id", "effective_from", name="uq_payroll_store_from"),
+                      CheckConstraint("effective_to is null or effective_to >= effective_from",
+                                      name="ck_payroll_store_dates"))
 
 
 class HolidayEarningsRecord(db.Model):

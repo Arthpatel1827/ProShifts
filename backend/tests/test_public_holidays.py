@@ -81,8 +81,11 @@ def decide(w, ent_id, who=None, **facts):
     return r.get_json()
 
 
-DAY_OFF = dict(ordinary_working_day=True, on_vacation=False, work_arrangement="none", qualification="met")
-NON_WORKING = dict(ordinary_working_day=False, on_vacation=False, work_arrangement="none")
+# M7.1: confirming the last-and-first rule beyond the punches on file is an exceptional decision and
+# needs a reason (review R2); the rule applies to s. 29 substitute days too (s. 29(4)).
+MET = "Worked the last and first scheduled days (payroll records)"
+DAY_OFF = dict(ordinary_working_day=True, on_vacation=False, work_arrangement="none", qualification="met", note=MET)
+NON_WORKING = dict(ordinary_working_day=False, on_vacation=False, work_arrangement="none", qualification="met", note=MET)
 
 
 def xmas_boxing_non_working(app, w, user=None):
@@ -216,7 +219,7 @@ def test_h03_eight_premium_hours_plus_holiday_pay_no_extra_base(app, hw):
     record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00")
     entry(app, w.staff_a, t(NYD, 9), t(NYD, 17), shift_loc=w.loc_a, w=w)
     decide(w, ent(app, w, NYD), ordinary_working_day=True, on_vacation=False, work_arrangement="required",
-           compensation="premium", qualification="met")
+           compensation="premium", qualification="met", note=MET)
     _, ts = sheet(w, NYD)
     assert (ts["premium_hours"], ts["regular_hours"], ts["overtime_hours"]) == (8.0, 0.0, 0.0)
     assert (ts["premium_pay"], ts["holiday_pay"], ts["regular_pay"], ts["total_pay"]) == ("240.00", "166.40", "0.00", "406.40")
@@ -234,7 +237,7 @@ def test_h04_regular_hours_then_substitute_paid_once_in_february(app, hw):
     entry(app, w.staff_a, t(NYD, 9), t(NYD, 17), shift_loc=w.loc_a, w=w)
     ent_id = ent(app, w, NYD)
     decide(w, ent_id, ordinary_working_day=True, on_vacation=False, work_arrangement="agreed",
-           work_agreement_date="2026-12-15", work_agreement_ref="Signed form #44", qualification="met")
+           work_agreement_date="2026-12-15", work_agreement_ref="Signed form #44", qualification="met", note=MET)
     r = w.client.put(f"/compliance/holidays/{ent_id}/substitute",
                      json={"substitute_date": "2027-02-12", "statement_given_on": "2026-12-20"}, headers=w.headers(w.manager_a))
     assert r.status_code == 200, r.get_json()
@@ -277,7 +280,7 @@ def test_h05_premium_hours_stay_out_of_overtime(app, hw):
     record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00")
     _forty_then_nyd(app, w)
     decide(w, ent(app, w, NYD), ordinary_working_day=True, on_vacation=False, work_arrangement="required",
-           compensation="premium", qualification="met")
+           compensation="premium", qualification="met", note=MET)
     _, ts = sheet(w, NYD)
     assert (ts["worked_hours"], ts["regular_hours"], ts["premium_hours"], ts["overtime_hours"]) == (48.0, 40.0, 8.0, 0.0)
     assert (ts["regular_pay"], ts["premium_pay"], ts["holiday_pay"], ts["total_pay"]) == ("800.00", "240.00", "166.40", "1206.40")
@@ -290,7 +293,7 @@ def test_h06_substitute_path_hours_count_toward_overtime(app, hw):
     _forty_then_nyd(app, w)
     ent_id = ent(app, w, NYD)
     e = decide(w, ent_id, ordinary_working_day=True, on_vacation=False, work_arrangement="agreed",
-               work_agreement_date="2026-12-10", work_agreement_ref="Email 2026-12-10", qualification="met")
+               work_agreement_date="2026-12-10", work_agreement_ref="Email 2026-12-10", qualification="met", note=MET)
     assert e["decision"]["path"] == "S27_SUBSTITUTE"
     _, ts = sheet(w, NYD)
     assert (ts["worked_hours"], ts["regular_hours"], ts["overtime_hours"], ts["premium_hours"]) == (48.0, 44.0, 4.0, 0.0)
@@ -312,13 +315,13 @@ def _h07(app, w):
 
 AGREED_PREMIUM = dict(ordinary_working_day=True, on_vacation=False, work_arrangement="agreed",
                       work_agreement_date="2026-12-10", work_agreement_ref="Form #7", compensation="premium",
-                      premium_agreement_date="2026-12-10", premium_agreement_ref="Form #7", qualification="met")
+                      premium_agreement_date="2026-12-10", premium_agreement_ref="Form #7", qualification="met", note=MET)
 
 
 def test_h07_failure_without_cause_premium_only(app, hw):
     w = hw
     ent_id = _h07(app, w)
-    decide(w, ent_id, **AGREED_PREMIUM, holiday_work="no_reasonable_cause", note="Left at 1 pm without notice")
+    decide(w, ent_id, **{**AGREED_PREMIUM, "holiday_work": "no_reasonable_cause", "note": "Left at 1 pm without notice"})
     _, ts = sheet(w, NYD)
     assert (ts["premium_pay"], ts["holiday_pay"], ts["total_pay"]) == ("120.00", "0.00", "120.00")
 
@@ -326,7 +329,7 @@ def test_h07_failure_without_cause_premium_only(app, hw):
 def test_h07_reasonable_cause_keeps_premium_option(app, hw):
     w = hw
     ent_id = _h07(app, w)
-    decide(w, ent_id, **AGREED_PREMIUM, holiday_work="reasonable_cause", note="Sent home sick, doctor's note #12")
+    decide(w, ent_id, **{**AGREED_PREMIUM, "holiday_work": "reasonable_cause", "note": "Sent home sick, doctor's note #12"})
     _, ts = sheet(w, NYD)
     assert (ts["premium_pay"], ts["holiday_pay"], ts["total_pay"]) == ("120.00", "166.40", "286.40")
 
@@ -411,10 +414,17 @@ def test_h10_two_stores_one_amount_other_employer_excluded(app, hw):
         for dd in (4, 5):
             d = date(2026, 11, 30) + timedelta(weeks=k, days=dd)
             entry(app, w.staff_a, t(d, 8), t(d, 18), shift_loc=w.loc_b, w=w)
+    # M7.1: two stores at one employer: the primary payroll store is confirmed explicitly (R8)
+    r = w.client.post("/compliance/payroll-stores", json={"location_id": w.loc_a, "user_id": w.staff_a,
+                                                          "pay_location_id": w.loc_a, "effective_from": "2026-01-01"},
+                      headers=w.headers(w.owner_a))
+    assert r.status_code == 200, r.get_json()
     xmas_boxing_non_working(app, w)
     e = decide(w, ent(app, w, NYD), **DAY_OFF)
     lb = e["holiday_component"]["lookback"]
     assert (lb["regular_wages"], lb["vacation_pay"], lb["amount"]) == ("3200.00", "128.00", "166.40")
+    assert e["pay_store_confirmed"] and not any("primary payroll store" in a for a in e["actions"])
+    assert e["status"] == "preview"                                   # live, unapproved weeks: preview
     with app.app_context():
         assert HolidayEntitlement.query.filter_by(comp_id=w.comp_a, user_id=w.staff_a, holiday_date=NYD).count() == 1
         assert HolidayEntitlement.query.get(e["ent_id"]).pay_location_id == w.loc_a
@@ -433,6 +443,8 @@ def test_non_working_day_substitute_or_pay_with_agreement(app, hw):
     record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00")
     ent_id = ent(app, w, NYD)
     e = decide(w, ent_id, ordinary_working_day=False, on_vacation=False, work_arrangement="none")
+    assert e["status"] == "needs_review" and e["decision"]["path"] is None          # s. 29(4): rule first (M7.1)
+    e = decide(w, ent_id, qualification="met", note=MET)
     assert e["decision"]["path"] == "S29_SUBSTITUTE" and e["holiday_component"] is None
     assert e["substitute_component"]["status"] == "outstanding"
     e = decide(w, ent_id, pay_instead_agreement_date="2026-12-20", pay_instead_agreement_ref="Email #3")
@@ -493,7 +505,7 @@ def test_both_adjacent_days_worked_qualifies_automatically(app, hw):
 def test_late_statement_and_extension_limits(app, hw):
     w = hw
     ent_id = ent(app, w, NYD)
-    decide(w, ent_id, ordinary_working_day=False, on_vacation=False, work_arrangement="none")
+    decide(w, ent_id, **NON_WORKING)
     put = lambda **b: w.client.put(f"/compliance/holidays/{ent_id}/substitute", json=b, headers=w.headers(w.manager_a))  # noqa: E731
     e = put(substitute_date="2027-01-15", statement_given_on="2027-01-02").get_json()
     assert any("not before the holiday" in f for f in e["flags"])                      # late notice flagged, pay kept
@@ -510,7 +522,7 @@ def test_employment_ends_before_substitute_day_flags_final_pay(app, hw):
     history_from(app, w, date(2026, 12, 28))
     record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00")
     ent_id = ent(app, w, NYD)
-    decide(w, ent_id, ordinary_working_day=False, on_vacation=False, work_arrangement="none")
+    decide(w, ent_id, **NON_WORKING)
     w.client.put(f"/compliance/holidays/{ent_id}/substitute", json={"substitute_date": "2027-02-19",
                                                                    "statement_given_on": "2026-12-20"},
                  headers=w.headers(w.manager_a))
@@ -691,7 +703,7 @@ def test_closed_period_export_unchanged_and_reconciles(app, hw):
     record(app, w, date(2026, 11, 30), date(2026, 12, 27), "3200.00", "128.00")
     _forty_then_nyd(app, w)
     decide(w, ent(app, w, NYD), ordinary_working_day=True, on_vacation=False, work_arrangement="required",
-           compensation="premium", qualification="met")
+           compensation="premium", qualification="met", note=MET)
     pid, ts = sheet(w, NYD)
     approve(w, pid)
     # Ria has no shift but is covered on Jan 1: an undecided holiday blocks closing (audit defect:
@@ -764,7 +776,7 @@ def test_mobile_contract_keys_preserved(app, hw):
 def test_statement_printable_but_not_proof_of_delivery(app, hw):
     w = hw
     ent_id = ent(app, w, NYD)
-    decide(w, ent_id, ordinary_working_day=False, on_vacation=False, work_arrangement="none")
+    decide(w, ent_id, **NON_WORKING)
     assert w.client.get(f"/compliance/holidays/{ent_id}/statement", headers=w.headers(w.manager_a)).status_code == 400
     w.client.put(f"/compliance/holidays/{ent_id}/substitute", json={"substitute_date": "2027-01-15"},
                  headers=w.headers(w.manager_a))

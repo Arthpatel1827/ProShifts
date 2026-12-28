@@ -3,7 +3,9 @@
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
+from extensions import db
 from services.compliance_service import ComplianceService
+from services.holiday_service import ConflictError
 
 router = Blueprint("compliance", __name__, url_prefix="/compliance")
 svc = ComplianceService()
@@ -16,6 +18,9 @@ def _run(fn, ok=200):
         return jsonify({"error": str(e)}), 403
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
+    except ConflictError as e:
+        db.session.rollback()
+        return jsonify({"error": str(e), "conflict": True}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -270,3 +275,17 @@ def add_holiday_earnings():
 def void_holiday_earnings(record_id):
     return _run(lambda: holidays.void_earnings(caller_user_id=_me(), record_id=record_id,
                                                reason=(request.get_json(silent=True) or {}).get("reason")))
+
+
+# ── Primary payroll store (M7.1, owner/GM) ───────────────────────────────────────
+@router.get("/payroll-stores")
+@jwt_required()
+def list_payroll_stores():
+    return _run(lambda: holidays.list_payroll_stores(caller_user_id=_me(), location_id=_location(),
+                                                     user_id=request.args.get("user_id", type=int)))
+
+
+@router.post("/payroll-stores")
+@jwt_required()
+def set_payroll_store():
+    return _run(lambda: holidays.set_payroll_store(caller_user_id=_me(), data=request.get_json(silent=True) or {}))

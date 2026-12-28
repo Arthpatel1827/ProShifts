@@ -85,9 +85,13 @@ def _holiday_detail(snapshot):
             label = f"{it.get('holiday_name')} {it.get('holiday_date')}"
             if pay.get("part") == "substitute":
                 label += f" (substitute {pay.get('pay_date')})"
-            how = (it.get("decision") or {}).get("path") or ""
             if it.get("external"):
-                how += f"; payroll provider {it['external'].get('reference')}"
+                # One payment, one reference: the provider's amount replaces the calculation (R1).
+                hours = it["external"].get("hours_treatment")
+                parts.append(f"{label}: PROVIDER {it['external'].get('reference')}"
+                             f"{'; holiday hours ' + hours if hours else ''} -> {pay.get('holiday_pay')}")
+                continue
+            how = (it.get("decision") or {}).get("path") or ""
             parts.append(f"{label}: {how}; {pay.get('window_start')}..{pay.get('window_end')}; "
                          f"{pay.get('formula') or ''} -> {pay.get('holiday_pay')}")
     return " | ".join(parts)
@@ -306,7 +310,7 @@ class PayPeriodService:
         approval = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=user_id).first()
         unresolved = [f for f in findings if f["severity"] == "exception"]
         # Public holidays (ESA Part X): one evaluation, shared with the review screen and the export.
-        holidays = hol.period_items(p, user_id, approving=approving) if emp else []
+        holidays = hol.period_items(p, user_id) if emp else []
         holiday_pay = Decimal(0)
         for it in holidays:
             for pay_part in it["payable"]:
@@ -315,6 +319,27 @@ class PayPeriodService:
         blockers = hol.blocking(holidays)
         from models import AppUser
         u = AppUser.query.get(user_id)
+        totals = {"regular_pay": str(money["regular"]) if rate is not None else None,
+                  "overtime_pay": str(money["overtime"]) if rate is not None else None,
+                  "premium_pay": str(money["premium"]) if rate is not None else None,
+                  "holiday_pay": str(holiday_pay.quantize(Decimal("0.01"))),
+                  "total_pay": (str((money["regular"] + money["overtime"] + money["premium"] + holiday_pay)
+                                    .quantize(Decimal("0.01"))) if rate is not None else None),
+                  "worked_hours": _h(tot["worked"]), "premium_hours": _h(tot["premium"]),
+                  "overtime_hours": _h(tot["overtime"])}
+        # R6: what was approved is shown apart from today's recalculation.
+        approved_totals = ({k: approval.snapshot.get(k) for k in totals} if approval else None)
+        changed = bool(approval and any(approved_totals.get(k) != v for k, v in totals.items()
+                                        if approved_totals.get(k) is not None))
+        # R4: one server answer for whether this timesheet can be approved now.
+        reasons = []
+        if approval:
+            reasons.append("Already approved")
+        if p.status == "closed":
+            reasons.append("This pay period is closed")
+        if missing:
+            reasons.append("A punch has no clock-out")
+        reasons += blockers
         return {
             "period_id": p.period_id, "user_id": user_id, "emp_id": emp.emp_id if emp else None,
             "name": (u.display_name or u.username) if u else None, "email": u.user_email if u else None,
@@ -330,6 +355,8 @@ class PayPeriodService:
             "total_pay": (str((money["regular"] + money["overtime"] + money["premium"] + holiday_pay).quantize(Decimal("0.01")))
                           if rate is not None else None),
             "holidays": holidays, "holiday_blockers": blockers,
+            "can_approve": not reasons, "approval_blockers": reasons,
+            "approved_totals": approved_totals, "changed_since_approval": changed,
             "payable_hours": _h(tot["payable"]), "eating_minutes": round(tot["eating"]),
             "paid_eating_minutes": round(tot["paid_eating"]), "unpaid_eating_minutes": round(tot["eating"] - tot["paid_eating"]),
             "rest_break_minutes": round(tot["rest"]), "missing_punches": missing,
@@ -369,6 +396,8 @@ class PayPeriodService:
             _require_employee(user_id, p.location_id)
         elif not Employment.query.filter_by(user_id=user_id, location_id=p.location_id).first():
             raise PermissionError("Not an employee at this store")
+        else:
+            return {"period": self._period_dict(p), "timesheet": _for_employee(self.build_timesheet(p, user_id))}
         return {"period": self._period_dict(p), "timesheet": self.build_timesheet(p, user_id)}
 
     def my_timesheet(self, *, user_id, day=None):
@@ -380,11 +409,14 @@ class PayPeriodService:
         if not d:
             raise ValueError("date must be YYYY-MM-DD")
         p = self.period_for(emp.location_id, d)
-        return {"period": self._period_dict(p, tzu.local_today(tz)), "timesheet": self.build_timesheet(p, user_id)}
+        return {"period": self._period_dict(p, tzu.local_today(tz)),
+                "timesheet": _for_employee(self.build_timesheet(p, user_id))}
 
     # ── Approve, close, reopen ───────────────────────────────────────────────────
     def approve(self, *, caller_user_id, period_id, user_id):
-        p = self._period(period_id)
+        # The period row is locked for the whole approval, so approve, unapprove and close of one
+        # period run one at a time (R7). Holiday rows are locked again in freeze().
+        p = self._period(period_id, lock=True)
         _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
         if p.status == "closed":
             raise ValueError("This pay period is closed")
@@ -399,7 +431,7 @@ class PayPeriodService:
         row = TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).first()
         if row:
             raise ValueError("Already approved")
-        at = datetime.utcnow()
+        at = tzu.utc_now().replace(tzinfo=None)      # the business clock (also frozen in tests)
         db.session.add(TimesheetApproval(period_id=period_id, user_id=user_id, approved_by=caller_user_id,
                                          approved_at=at, snapshot=json.loads(json.dumps(sheet, default=str))))
         from services.holiday_service import HolidayService
@@ -412,7 +444,7 @@ class PayPeriodService:
         return self.build_timesheet(p, user_id)
 
     def unapprove(self, *, caller_user_id, period_id, user_id):
-        p = self._period(period_id)
+        p = self._period(period_id, lock=True)
         _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
         if p.status == "closed":
             raise ValueError("This pay period is closed; reopen it first")
@@ -439,6 +471,19 @@ class PayPeriodService:
                    and not s["approved"]]
         if waiting:
             raise ValueError(f"Approve every timesheet first: {', '.join(n or '?' for n in waiting)}")
+        # R7: holiday pay is revalidated against what was approved. A correction since then (a voided
+        # record, a corrected punch in the lookback weeks) must go through unapprove and re-approve.
+        changed = []
+        for s in sheets:
+            if not s["approved"]:
+                continue
+            a = TimesheetApproval.query.filter_by(period_id=p.period_id, user_id=s["user_id"]).first()
+            before, now_ = a.snapshot.get("holiday_pay"), s["holiday_pay"]
+            if before is not None and Decimal(str(before)) != Decimal(str(now_)):
+                changed.append(f"{s['name']} (approved ${before}, now ${now_})")
+        if changed:
+            raise ValueError("Holiday pay changed after approval for " + ", ".join(changed) +
+                             ". Unapprove and approve those timesheets again before closing.")
         p.status, p.closed_by, p.closed_at = "closed", caller_user_id, datetime.utcnow()
         p.history = (p.history or []) + [{"action": "closed", "by": caller_user_id, "at": p.closed_at.isoformat()}]
         db.session.commit()
@@ -518,6 +563,8 @@ class PayPeriodService:
         if not row:
             return False
         db.session.delete(row)
+        from services.holiday_service import HolidayService
+        HolidayService().unfreeze(p, entry.user_id, why=why)       # R7: release what that approval locked
         p.history = (p.history or []) + [{"action": "approval_withdrawn", "user_id": entry.user_id, "by": by_user_id,
                                           "entry_id": entry.entry_id, "reason": why,
                                           "at": datetime.utcnow().isoformat()}]
@@ -572,6 +619,18 @@ class PayPeriodService:
         if not p:
             raise LookupError("Pay period not found")
         return p
+
+
+def _for_employee(sheet):
+    """An employee's own timesheet (R8): their pay, without reviewers' notes, evidence, history,
+    payroll references or blocker texts about holiday decisions."""
+    from services.holiday_service import staff_view
+    out = dict(sheet)
+    out["holidays"] = staff_view(sheet.get("holidays"))
+    out["holiday_review"] = bool(sheet.get("holiday_blockers"))
+    out.pop("holiday_blockers", None)
+    out["approval_blockers"] = [] if sheet.get("can_approve") else ["Your manager is reviewing this timesheet."]
+    return out
 
 
 def _csv_safe(v):

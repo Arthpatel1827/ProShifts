@@ -246,6 +246,9 @@ def test_r2_contradictions_and_strict_values_are_refused(app, hw, monkeypatch):
     assert put(w, f"/compliance/holidays/{ent_id}/decision", {"qualification": "met", "note": MET_NOTE}).status_code == 200
     monkeypatch.setattr(tzu, "utc_now", lambda: datetime(2026, 12, 28, 17, tzinfo=UTC))
     shift_only(app, w, NYD)
+    dec23 = date(2026, 12, 23)
+    punch(app, w.staff_a, shift_only(app, w, dec23), t(dec23, 9), t(dec23, 17))     # last before: worked
+    shift_only(app, w, date(2027, 1, 4))                                            # first after: still ahead
     r = put(w, f"/compliance/holidays/{ent_id}/decision", {"work_arrangement": "required", "compensation": "premium",
                                                            "holiday_work": "completed", "note": "x"})
     assert r.status_code == 400 and "hasn't happened" in r.get_json()["error"]          # future shift "completed"
@@ -631,7 +634,11 @@ def test_r8_primary_payroll_store_is_explicit_and_effective_dated(app, hw):
     assert any("primary payroll store" in a for a in e["actions"])               # two stores, none confirmed
     payroll_store(w, w.loc_a, "2026-01-01")
     payroll_store(w, w.loc_a2, "2027-01-01")
-    x, n = get_ent(w, ent(app, w, XMAS)), get_ent(w, ent(app, w, NYD))
+    with app.app_context():
+        mgr_up = w._user("up.mgr@a.test", "Uma Uptown", w.comp_a, w.loc_a2, w._role(w.loc_a2, "Manager"), rate=25)
+        db.session.commit()
+    x = get_ent(w, ent(app, w, XMAS))
+    n = w.client.get(f"/compliance/holidays/{ent(app, w, NYD)}", headers=w.headers(mgr_up)).get_json()
     assert (x["pay_location_id"], n["pay_location_id"]) == (w.loc_a, w.loc_a2)
     assert not any("primary payroll store" in a for a in n["actions"])
     hist = w.client.get(f"/compliance/payroll-stores?location_id={w.loc_a}&user_id={w.staff_a}",

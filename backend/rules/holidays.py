@@ -163,6 +163,8 @@ PATHS = {
     "PREMIUM_ONLY": ("Premium pay only for hours actually worked (failed without reasonable cause)",
                      "ESA s. 27(4), 28(4), 30(4); Part X"),
     "NOT_QUALIFIED": ("No public holiday pay: failed the last-and-first rule without reasonable cause", "ESA s. 26(2)"),
+    "NOT_QUALIFIED_S29": ("No substitute day or public holiday pay: failed the last-and-first rule without reasonable cause",
+                          "ESA s. 29(4)"),
     "NO_WORK_NO_CAUSE": ("No entitlement: agreed or required holiday shift not worked, without reasonable cause",
                          "ESA s. 27(4), 28(4), 30(4)"),
     "EXEMPT": ("Not covered by Part X (exemption recorded)", "O. Reg. 285/01"),
@@ -217,6 +219,17 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
                          "Have the payroll provider calculate this one and record the result.")
         return d
     if f.get("leave_or_layoff"):
+        # s. 29(4) applies to s. 29(2.1): the last regularly scheduled day before the leave or lay-off
+        # and the first after it (guide: Lydia). The schedule around the holiday can't show that, so
+        # only the reviewer's answer counts.
+        qual = f.get("qualification")
+        if qual is None:
+            d.missing.append("Last-and-first rule (s. 29(4)): did the employee work their last scheduled day before "
+                             "the leave or lay-off and their first after it, or have reasonable cause?")
+            return d
+        if qual == "failed":
+            d.status = "not_owed"
+            return _set(d, "NOT_QUALIFIED_S29")
         d.status = "ready"
         return _set(d, "S29_LEAVE_LAYOFF", holiday_pay=True)
 
@@ -256,7 +269,15 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
                 return _set(d, "NOT_QUALIFIED")
             d.status = "ready"
             return _set(d, "S26_DAY_OFF", holiday_pay=True)
-        # non-working day or vacation (s. 29)
+        # non-working day or vacation (s. 29). s. 29(4): no entitlement under s. 29(1), (2.1) or (3)
+        # if the employee fails the last-and-first rule without reasonable cause. Eligibility is
+        # decided once, at the original holiday; the substitute day isn't tested again.
+        if qual is None:
+            d.missing.append(_last_first_question(evidence))
+            return d
+        if qual == "failed":
+            d.status = "not_owed"
+            return _set(d, "NOT_QUALIFIED_S29")
         if _before(f.get("pay_instead_agreement_date"), holiday) or f.get("pay_instead_agreement_date"):
             d.status = "ready"
             return _set(d, "S29_PAY_INSTEAD", holiday_pay=True)
@@ -287,7 +308,10 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
     work = f.get("holiday_work")
     scheduled = float(evidence.get("scheduled_minutes_on_holiday") or 0)
     if work is None:
-        if worked > 0 and (scheduled == 0 or worked + 15 >= scheduled):
+        # Only a full shift counts automatically (guide: the employee must work "all of" it). Any
+        # shortfall, or hours with no schedule to compare against, goes to the reviewer; it is
+        # never denied automatically.
+        if scheduled > 0 and worked >= scheduled:
             work = "completed"
         else:
             d.missing.append("The agreed or required holiday shift was not fully worked "
@@ -310,10 +334,27 @@ def decide(holiday: date, facts: dict, evidence: dict) -> Decision:
                 substitute=not premium, regular_hours=not premium)
 
 
+def plan(holiday: date, facts: dict, evidence: dict) -> Decision:
+    """The arrangement as planned, before attendance is known: the same decision with the
+    last-and-first rule and the holiday shift assumed to go as scheduled. Used to prepare
+    substitute-day terms and the written statement (which must be given before the holiday)
+    and to classify holiday hours; never to pay anything."""
+    f = dict(facts or {})
+    if f.get("qualification") is None:
+        f["qualification"] = "met"
+    ev = dict(evidence or {})
+    if f.get("holiday_work") is None and f.get("work_arrangement") in ("required", "agreed"):
+        f["holiday_work"] = "completed"
+        ev["worked_minutes_on_holiday"] = max(float(ev.get("worked_minutes_on_holiday") or 0),
+                                              float(ev.get("scheduled_minutes_on_holiday") or 0))
+    return decide(holiday, f, ev)
+
+
 def _last_first_question(evidence) -> str:
     lf = evidence.get("last_first")
     detail = {"pending": "the first regularly scheduled day after the holiday hasn't happened yet",
               "unclear": "a punch is missing or short on the last day before or first day after",
+              "unassigned": "a punch on the last or first day has no shift, so its store isn't known",
               "none": "no regularly scheduled day was found before or after"}.get(lf, "not yet checked")
     return ("Last-and-first rule: confirm the employee worked the last regularly scheduled day before and the "
             f"first after, or had reasonable cause ({detail}). Missing punches alone never deny pay.")
