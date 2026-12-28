@@ -215,6 +215,20 @@ class PayPeriodService:
         _, hi = tzu.day_bounds(tz, p.end_date)
         emp = _same_company_employment(user_id, loc)
         entries = self._store_entries_q(loc, lo, hi, user_id).all()
+        # N2: a punch with no shift belongs to one store only: the employee's (confirmed) primary
+        # payroll store for that date. Unconfirmed, it is listed and blocks approval (below).
+        from services.holiday_service import shiftless_store
+        unassigned = []
+        kept = []
+        for t in entries:
+            if t.shift_id is None:
+                where, ok = shiftless_store(t)
+                if ok and where != loc:
+                    continue
+                if not ok:
+                    unassigned.append(t)
+            kept.append(t)
+        entries = kept
         entry_ids = {t.entry_id for t in entries}
 
         # Rules engine per work week overlapping the period (employer-wide hours, ESA weeks)
@@ -339,6 +353,10 @@ class PayPeriodService:
             reasons.append("This pay period is closed")
         if missing:
             reasons.append("A punch has no clock-out")
+        for t in unassigned:
+            reasons.append(f"The punch on {tzu.as_aware_utc(t.clock_in).astimezone(tz).date()} has no shift and this "
+                           "employee works at more than one store: set their primary payroll store so it is paid at "
+                           "one store only.")
         reasons += blockers
         return {
             "period_id": p.period_id, "user_id": user_id, "emp_id": emp.emp_id if emp else None,
@@ -426,6 +444,9 @@ class PayPeriodService:
         sheet = self.build_timesheet(p, user_id, approving=True)
         if sheet["missing_punches"]:
             raise ValueError("This timesheet has a punch with no clock-out. Correct it before approving.")
+        unassigned = [r for r in sheet["approval_blockers"] if "has no shift" in r]
+        if unassigned:
+            raise ValueError(unassigned[0])
         if sheet["holiday_blockers"]:
             raise ValueError("Public holiday pay needs review before approval: " + " | ".join(sheet["holiday_blockers"]))
         row = TimesheetApproval.query.filter_by(period_id=period_id, user_id=user_id).first()

@@ -730,9 +730,16 @@ def test_r8_unassigned_punch_and_mixed_work_weeks_are_flagged(app, hw):
     payroll_store(w, w.loc_a, "2026-01-01")
     for hd in (XMAS, BOXING):
         decide(w, ent(app, w, hd), **NON_WORKING)
-    punch(app, w.staff_a, None, t(date(2026, 12, 8), 9), t(date(2026, 12, 8), 17))     # no shift: which store?
+    punch(app, w.staff_a, None, t(date(2026, 12, 8), 9), t(date(2026, 12, 8), 17))     # no shift
     e = decide(w, ent(app, w, NYD), **DAY_OFF)
-    assert any("no shift" in a for a in e["actions"])
+    assert not any("no shift" in a for a in e["actions"])                          # store confirmed: paid there
+    with app.app_context():
+        from models import PayrollStoreAssignment
+        PayrollStoreAssignment.query.delete()
+        db.session.commit()
+    e = get_ent(w, e["ent_id"])
+    assert any("no shift" in a for a in e["actions"])                              # unconfirmed: which store?
+    payroll_store(w, w.loc_a, "2026-01-01")
     with app.app_context():
         TimeEntry.query.filter_by(user_id=w.staff_a, shift_id=None).delete()
         LaborPolicy.query.get(w.loc_a2).week_start_day = 6
@@ -815,3 +822,31 @@ def test_m71_multistore_and_substitute_end_to_end(app, hw):
     assert csv_row(text_feb, w.staff_a)["holiday_pay"] == "133.12"
     assert "Boxing Day 2026-12-26 (substitute 2027-02-12)" in csv_row(text_feb, w.staff_a)["holiday_detail"]
     dump_evidence(app, w, "substitute_feb12_weekly", pid_feb, w.staff_a, text_feb)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# N2 (found during M7.1; pre-existing since M6): a punch with no shift, for an employee with jobs at
+# two stores, was listed and paid on BOTH stores' timesheets. It must block approval at both until
+# it is attached to a shift, so it can't be paid twice.
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def test_n2_shiftless_punch_of_a_multi_store_employee_cant_be_approved_twice(app, hw):
+    w = hw
+    second_store_job(app, w)
+    punch(app, w.staff_a, None, t(date(2026, 12, 8), 9), t(date(2026, 12, 8), 17))
+    with app.app_context():
+        mgr_up = w._user("up.mgr@a.test", "Uma Uptown", w.comp_a, w.loc_a2, w._role(w.loc_a2, "Manager"), rate=25)
+        db.session.commit()
+    pid_down, down = sheet(w, date(2026, 12, 8))
+    pid_up, up = sheet(w, date(2026, 12, 8), loc=w.loc_a2, who=mgr_up)
+    for ts in (down, up):
+        assert ts["can_approve"] is False and any("no shift" in b for b in ts["approval_blockers"]), ts["approval_blockers"]
+    approve(w, pid_down, expect=400)
+    r = w.client.post(f"/compliance/pay-periods/{pid_up}/approve", json={"user_id": w.staff_a}, headers=w.headers(mgr_up))
+    assert r.status_code == 400
+    # With a confirmed primary payroll store, the punch is paid there once and listed nowhere else.
+    payroll_store(w, w.loc_a, "2026-01-01")
+    _, down = sheet(w, date(2026, 12, 8))
+    _, up = sheet(w, date(2026, 12, 8), loc=w.loc_a2, who=mgr_up)
+    assert (down["worked_hours"], down["regular_pay"], up["worked_hours"]) == (8.0, "160.00", 0.0)
+    approve(w, pid_down)

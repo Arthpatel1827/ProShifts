@@ -101,8 +101,10 @@ def round_to(dt: datetime, minutes: int) -> datetime:
 def entry_location(entry: TimeEntry):
     if entry.shift and entry.shift.location_id:
         return entry.shift.location_id
-    emp = Employment.query.filter_by(user_id=entry.user_id, status="active").order_by(Employment.emp_id).first()
-    return emp.location_id if emp else None
+    # M7.1 (N2): a punch with no shift belongs to the store that pays it, the same rule the
+    # timesheets use, so corrections and period locks find the approval that actually paid it.
+    from services.holiday_service import shiftless_store
+    return shiftless_store(entry)[0]
 
 
 def managers_of(location_id):

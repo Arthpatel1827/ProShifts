@@ -95,8 +95,25 @@ def store_tz(loc_id):
 def entry_store(t: TimeEntry):
     if t.shift and t.shift.location_id:
         return t.shift.location_id
-    emp = Employment.query.filter_by(user_id=t.user_id, status="active").order_by(Employment.emp_id).first()
-    return emp.location_id if emp else None
+    return shiftless_store(t)[0]
+
+
+def shiftless_store(t: TimeEntry):
+    """(store, confirmed) for a punch with no shift (N2). One store: that store. Several stores of
+    one employer: the primary payroll store confirmed for that date. Otherwise the earliest
+    active job, unconfirmed: the punch then blocks approval wherever it is listed."""
+    emps = Employment.query.filter(Employment.user_id == t.user_id, Employment.location_id.isnot(None)).all()
+    ordered = sorted(emps, key=lambda e: (e.status != "active", e.emp_id))
+    first = ordered[0].location_id if ordered else None
+    if len({e.location_id for e in emps}) <= 1:
+        return first, True
+    comps = {e.comp_id for e in emps}
+    if len(comps) == 1:
+        day = tzu.as_aware_utc(t.clock_in).astimezone(store_tz(first)).date()
+        loc, ok, _ = HolidayService().resolve_pay_store(next(iter(comps)), t.user_id, day)
+        if ok:
+            return loc, True
+    return first, False
 
 
 def local_day(t: TimeEntry, loc_id=None):
@@ -260,7 +277,7 @@ class HolidayService:
             return "unclear", "a punch has no clock-out"
         if not entries:
             return "unclear", "no punches recorded"
-        if multi_store and any(t.shift_id is None for t, _, _ in entries):
+        if any(t.shift_id is None and not shiftless_store(t)[1] for t, _, _ in entries):
             return "unassigned", "a punch has no shift, so its store isn't known"
         need = sum(self._shift_minutes(s) for s in shifts)
         got = sum(self._work_minutes(t) for t, _, _ in entries)
@@ -276,7 +293,7 @@ class HolidayService:
         on_day = self._company_entries(ent.comp_id, ent.user_id, hd, hd)
         worked = sum(self._work_minutes(t) for t, _, _ in on_day if t.clock_out is not None)
         open_on_day = [t.entry_id for t, _, _ in on_day if t.clock_out is None]
-        unassigned_on_day = [t.entry_id for t, _, _ in on_day if t.shift_id is None] if multi else []
+        unassigned_on_day = [t.entry_id for t, _, _ in on_day if t.shift_id is None and not shiftless_store(t)[1]]
         shifts_on_day = self._company_shifts(ent.comp_id, ent.user_id, hd, hd)
         scheduled = sum(self._shift_minutes(s) for s, _ in shifts_on_day)
         span = 60
@@ -428,9 +445,9 @@ class HolidayService:
             if t.clock_out is None:
                 issues.append(f"Entry on {d} has no clock-out; its wages can't be counted yet.")
                 continue
-            if multi and t.shift_id is None:
+            if t.shift_id is None and not shiftless_store(t)[1]:
                 issues.append(f"Entry on {d} has no shift, so ProShifts can't tell which store it belongs to. "
-                              "Attach it to a shift before holiday pay can be final.")
+                              "Set the employee's primary payroll store before holiday pay can be final.")
                 continue
             if not self.is_ontario(loc):
                 foreign.add(loc)
@@ -631,7 +648,8 @@ class HolidayService:
         if ev["open_entries_on_holiday"]:
             decision_actions.append("A punch on the holiday has no clock-out; correct it so holiday hours are known.")
         if ev["unassigned_entries_on_holiday"]:
-            decision_actions.append("A punch on the holiday has no shift, so its store isn't known. Attach it to a shift.")
+            decision_actions.append("A punch on the holiday has no shift, so its store isn't known. Set the employee's "
+                                    "primary payroll store.")
         store, confirmed, how = self.resolve_pay_store(ent.comp_id, ent.user_id, ent.holiday_date)
         out["pay_store_confirmed"] = confirmed
         if not confirmed:
