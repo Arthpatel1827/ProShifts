@@ -743,6 +743,14 @@ def test_closed_period_export_unchanged_and_reconciles(app, hw):
                                        for k in ("window_start", "window_end", "regular_wages", "vacation_pay", "formula", "status")}
         view["holiday"]["hours_on_holiday"] = item["evidence"]["worked_minutes_on_holiday"] / 60
         open(os.path.join(d, "h05_manager_view.json"), "w").write(json.dumps(view, indent=2))
+        from models import TimesheetApproval                    # the approved snapshot the export came from
+        with app.app_context():
+            ap = TimesheetApproval.query.filter_by(period_id=pid, user_id=w.staff_a).one()
+            snap = {k: ap.snapshot.get(k) for k in ("worked_hours", "regular_hours", "overtime_hours", "premium_hours",
+                                                    "regular_pay", "overtime_pay", "premium_pay", "holiday_pay",
+                                                    "total_pay")}
+            snap["approved_at"] = ap.approved_at.isoformat()
+        open(os.path.join(d, "h05_approved_snapshot.json"), "w").write(json.dumps(snap, indent=2))
     # later changes (rate, a new record) don't touch the closed export
     with app.app_context():
         Employment.query.filter_by(user_id=w.staff_a).first().hourly_rate = Decimal("99")

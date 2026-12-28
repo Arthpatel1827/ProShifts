@@ -83,7 +83,23 @@ def test_r10_backdated_store_change_never_duplicates_or_loses_the_160(app, hw):
     _, a_again = sheet(w, dec8)
     assert a_again["approved_totals"]["regular_pay"] == "160.00"               # the approval still pays it
     assert export(w, pid_a) == csv_a
-    assert csv_row(csv_a, w.staff_a)["regular_pay"] == "160.00"
+    # Store B approves and closes its own period: the combined total stays $160, once.
+    r = w.client.post(f"/compliance/pay-periods/{pid_b}/approve", json={"user_id": w.staff_a}, headers=w.headers(mgr_up))
+    assert r.status_code == 200, r.get_json()
+    assert w.client.post(f"/compliance/pay-periods/{pid_b}/close", headers=w.headers(mgr_up)).status_code == 200
+    csv_b = w.client.get(f"/compliance/pay-periods/{pid_b}/export.csv", headers=w.headers(mgr_up)).get_data(as_text=True)
+    with app.app_context():
+        snaps = [a.snapshot for a in TimesheetApproval.query.filter_by(user_id=w.staff_a).all()]
+    assert sum(Decimal(x["regular_pay"]) for x in snaps) == Decimal("160.00")
+    pay_a = Decimal(csv_row(csv_a, w.staff_a)["regular_pay"])
+    pay_b = sum(Decimal(r["regular_pay"]) for r in __import__("csv").DictReader(__import__("io").StringIO(csv_b))
+                if r["employee_id"] == str(w.staff_a))
+    assert (pay_a, pay_b, pay_a + pay_b) == (Decimal("160.00"), Decimal("0"), Decimal("160.00"))
+    import os
+    if os.environ.get("M7_EVIDENCE_DIR"):                                       # report evidence; synthetic
+        d = os.environ["M7_EVIDENCE_DIR"]
+        open(os.path.join(d, "r10_store_a_closed.csv"), "w").write(csv_a.replace("Sam Staff", "Employee A"))
+        open(os.path.join(d, "r10_store_b_closed.csv"), "w").write(csv_b.replace("Sam Staff", "Employee A"))
 
 
 def test_r10_backdated_change_is_allowed_after_the_last_approved_date(app, hw):

@@ -804,7 +804,17 @@ def test_m71_multistore_and_substitute_end_to_end(app, hw):
     text_down = export(w, pid_down)
     assert csv_row(text_down, w.staff_a)["holiday_pay"] == "166.40"
     dump_evidence(app, w, "multistore_downtown_paystore", pid_down, w.staff_a, text_down)
-    dump_evidence(app, w, "multistore_uptown_worked", pid_up, w.staff_a, None, who=mgr_up)
+    # Uptown (the store where the hours were worked) closes too: its export carries the premium, not holiday pay.
+    with app.app_context():
+        up_ent = HolidayService().ensure(w.comp_a, mgr_up, NYD).ent_id
+    r = put(w, f"/compliance/holidays/{up_ent}/decision", NON_WORKING, who=mgr_up)
+    assert r.status_code == 200, r.get_json()
+    r = w.client.post(f"/compliance/pay-periods/{pid_up}/close", headers=w.headers(mgr_up))
+    assert r.status_code == 200, r.get_json()
+    text_up = w.client.get(f"/compliance/pay-periods/{pid_up}/export.csv", headers=w.headers(mgr_up)).get_data(as_text=True)
+    up_row = csv_row(text_up, w.staff_a)
+    assert (up_row["premium_pay"], up_row["holiday_pay"], up_row["total_pay"]) == ("240.00", "0.00", "240.00")
+    dump_evidence(app, w, "multistore_uptown_worked", pid_up, w.staff_a, text_up, who=mgr_up)
     # Boxing Day (Sat): non-working day -> substitute Feb 12, statement given before the holiday
     box = ent(app, w, BOXING)
     decide(w, box, **NON_WORKING)
