@@ -704,3 +704,23 @@ def test_r8_unassigned_punch_and_mixed_work_weeks_are_flagged(app, hw):
     entry(app, w.staff_a, t(date(2026, 12, 9), 9), t(date(2026, 12, 9), 17), shift_loc=w.loc_a2, w=w)
     e = get_ent(w, e["ent_id"])
     assert any("work week" in a for a in e["actions"])
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# N1 (found during M7.1, not in the review): hours recorded before the employment start date were
+# silently counted as "verified zero" days, giving a final $0.00. They must go to review.
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def test_n1_hours_before_the_start_date_are_not_a_verified_zero(app, hw):
+    w = hw
+    history_from(app, w, date(2026, 11, 1))
+    vacation_each_pay(app, w)
+    for hd in (XMAS, BOXING):
+        decide(w, ent(app, w, hd), **NON_WORKING)
+    entry(app, w.staff_a, t(date(2026, 12, 21), 9), t(date(2026, 12, 21), 17), shift_loc=w.loc_a, w=w)
+    with app.app_context():
+        Employment.query.filter_by(user_id=w.staff_a).first().start_date = date(2026, 12, 27)   # wrong start date
+        db.session.commit()
+    e = decide(w, ent(app, w, NYD), **DAY_OFF)
+    assert e["holiday_component"]["holiday_pay"] is None and e["status"] == "needs_review"
+    assert any("before the employment start date" in a for a in e["actions"])

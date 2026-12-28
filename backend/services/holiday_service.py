@@ -404,6 +404,15 @@ class HolidayService:
                 missing_days.append(d)
             else:
                 own_days.append(d)
+        if before_hire:
+            # N1: a "verified zero" day can't have hours on it. Punches before the start date mean the
+            # start date (or the punch) is wrong: never silently count them as zero.
+            pre = sorted({d for _, _, d in self._company_entries(comp_id, user_id, before_hire[0], before_hire[-1])
+                          if d in set(before_hire)})
+            if pre:
+                issues.append(f"Hours are recorded on {pre[0]}" + (f"–{pre[-1]}" if len(pre) > 1 else "") +
+                              f", before the employment start date {hire}. Correct the start date (or the punches) "
+                              "before holiday pay can be calculated.")
         if missing_days:
             why = ("the store hasn't set the date ProShifts' records start" if history_start is None
                    else f"ProShifts' records start {history_start}")
