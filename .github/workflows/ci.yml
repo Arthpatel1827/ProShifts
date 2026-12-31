@@ -121,3 +121,13 @@ jobs:
           cp .env.example .env
           sed -i 's/^POSTGRES_PASSWORD=$/POSTGRES_PASSWORD=ci/; s/^JWT_SECRET_KEY=$/JWT_SECRET_KEY=ci-only-secret-key-that-is-long-enough-123456/' .env
           docker compose config -q
+
+  compose:
+    name: Compose startup, migrations and smoke tests
+    runs-on: ubuntu-latest
+    needs: [docker]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start the whole stack from scratch, smoke-test it, restart it, tear it down
+        run: deploy/compose-smoke.sh
