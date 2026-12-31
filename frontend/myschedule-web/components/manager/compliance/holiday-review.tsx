@@ -8,7 +8,7 @@ import { Field, FormError, Input, Select, Textarea } from "@/components/ui/form"
 import { Badge, Card, CardHeader } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
-    addEarningsRecord, getHoliday, HOLIDAY_STATUS, holidayStatementUrl, listEarningsRecords, listHolidays,
+    addEarningsRecord, getHoliday, HOLIDAY_STATUS, holidayStatementUrl, listEarningsRecords, listHolidays, listOutstandingHolidays,
     listPayrollStores, saveHolidayDecision, saveHolidayExternal, saveHolidaySubstitute, setPayrollStore, voidEarningsRecord,
     type HolidayEntitlement, type HolidayFacts, type HolidayItem, type Lookback, type Timesheet,
 } from "@/lib/api/compliance";
@@ -24,6 +24,50 @@ const money = (v: string | null | undefined) => (v == null ? "—" : `$${Number(
 export function HolidayStatusBadge({ status }: { status: HolidayEntitlement["status"] }) {
     const s = HOLIDAY_STATUS[status];
     return <Badge tone={s.tone}>{s.label}</Badge>;
+}
+
+/** Every holiday obligation still unresolved at this store, however old (review, Dec 31). */
+export function OutstandingHolidaysCard({ locationId, onOpen, refreshKey }: { locationId: number; onOpen: (id: number) => void; refreshKey?: number }) {
+    const q = useQuery(["holidays-outstanding", locationId, refreshKey ?? 0], () => listOutstandingHolidays(locationId));
+    const [all, setAll] = useState(false);
+    const rows = q.data?.outstanding ?? [];
+    if (!rows.length) return null;
+    const shown = all ? rows : [...rows].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, 5);
+    const overdue = rows.filter((r) => r.overdue).length;
+    return (
+        <Card>
+            <CardHeader title="Outstanding public holiday obligations"
+                        description={`${rows.length} unresolved${overdue ? ` · ${overdue} overdue` : ""} · ${money(q.data?.total_owed)} owed. These stay listed until paid in an approved timesheet or decided.`} />
+            <div className="overflow-x-auto">
+                <table className="w-full min-w-[720px] text-sm">
+                    <thead className="bg-muted/50 text-left text-xs text-muted-foreground">
+                        <tr><th className="px-4 py-2">Employee</th><th className="px-4 py-2">Holiday</th><th className="px-4 py-2">What</th>
+                            <th className="px-4 py-2">Due</th><th className="px-4 py-2 text-right">Amount</th><th className="px-4 py-2">Paid in</th><th className="px-4 py-2" /></tr>
+                    </thead>
+                    <tbody className="divide-y divide-border">
+                        {shown.map((r) => (
+                            <tr key={`${r.ent_id}-${r.part}`}>
+                                <td className="px-4 py-2">{r.name}{r.employment_ended && <div className="text-xs text-muted-foreground">employment ended {r.employment_ended}</div>}</td>
+                                <td className="px-4 py-2">{r.holiday_name}<div className="text-xs text-muted-foreground">{r.holiday_date}</div></td>
+                                <td className="px-4 py-2 text-xs">{r.part === "decision" ? "Needs a decision" : r.part === "substitute" ? "Substitute-day pay" : "Holiday pay"}</td>
+                                <td className="px-4 py-2 text-xs tabular-nums">{r.due_date}
+                                    {r.overdue ? <div className="font-medium text-warning">overdue · {r.days_outstanding} days</div>
+                                        : <div className="text-muted-foreground">{r.days_outstanding} days</div>}</td>
+                                <td className="px-4 py-2 text-right tabular-nums">{money(r.amount)}</td>
+                                <td className="px-4 py-2 text-xs tabular-nums">{r.pays_in_period ? `${r.pays_in_period.start_date} – ${r.pays_in_period.end_date}` : "—"}</td>
+                                <td className="px-4 py-2 text-right"><Button size="sm" variant="outline" onClick={() => onOpen(r.ent_id)}>Review</Button></td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+            {rows.length > 5 && (
+                <div className="border-t border-border px-4 py-2">
+                    <Button size="sm" variant="ghost" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</Button>
+                </div>
+            )}
+        </Card>
+    );
 }
 
 /** Holidays touching this pay period, across its timesheets. */
@@ -63,7 +107,7 @@ export function PeriodHolidaysCard({ timesheets, onOpen }: { timesheets: Timeshe
                                     <td className="px-4 py-2 text-right tabular-nums font-medium">
                                         {pay ? money(pay.holiday_pay) : it.pays_here ? "—" : <span className="text-xs font-normal text-muted-foreground">paid at {it.pay_location_name}</span>}
                                         {pay && it.status !== "ready" && it.status !== "resolved_external" && <div className="text-xs font-normal text-warning">not final</div>}
-                                        {pay?.carried_from && <div className="text-xs font-normal text-muted-foreground">carried forward from {pay.carried_from}</div>}
+                                        {pay?.carried_from && <div className="text-xs font-normal text-warning">overdue: due {pay.due_date ?? pay.carried_from}, carried forward</div>}
                                         {pay?.formula && <div className="text-xs font-normal text-muted-foreground">{pay.formula}</div>}</td>
                                     <td className="px-4 py-2 text-xs">{it.substitute_component ? `${it.substitute_component.status_label ?? ""} ${it.substitute_component.substitute_date ?? ""}` : "—"}</td>
                                     <td className="px-4 py-2 text-right"><Button size="sm" variant="outline" onClick={() => onOpen(it.ent_id)}>Review</Button></td>

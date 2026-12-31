@@ -196,7 +196,8 @@ export type HolidayEntitlement = {
 export type HolidayItem = HolidayEntitlement & {
     payable: { part: "holiday" | "substitute"; pay_date: string | null; holiday_pay: string | null; status: string;
                window_start: string | null; window_end: string | null; formula: string | null; already_paid_in_period: number | null;
-               provider_reference?: string | null; carried_from?: string | null }[];
+               provider_reference?: string | null; carried_from?: string | null;
+               due_date?: string | null; overdue?: boolean }[];
     pays_here: boolean; worked_here: boolean; blockers?: string[];
 };
 
@@ -211,6 +212,20 @@ export async function listHolidays(locationId: number, start?: string, end?: str
                                  summary: Record<HolidayStatus, number> }[];
                      outstanding_substitutes: HolidayEntitlement[]; can_decide: boolean; can_record_earnings: boolean }>(
         `/compliance/holidays${qs({ location_id: locationId, start, end })}`);
+}
+
+/** Holiday obligations still unresolved at this pay store: owed and unpaid, or awaiting a decision.
+ *  Nothing ages off this list; it clears only when paid in an approved timesheet or decided. */
+export type OutstandingHoliday = {
+    ent_id: number; user_id: number; name: string; holiday_name: string; holiday_date: string;
+    employment_ended: string | null; part: "holiday" | "substitute" | "decision";
+    status: string; amount: string | null; due_date: string; days_outstanding: number; overdue: boolean;
+    carried_from?: string | null; pays_in_period: { start_date: string; end_date: string } | null; actions: string[];
+};
+
+export async function listOutstandingHolidays(locationId: number) {
+    return api.get<{ as_of: string; outstanding: OutstandingHoliday[]; total_owed: string }>(
+        `/compliance/holidays/outstanding${qs({ location_id: locationId })}`);
 }
 
 export async function getHoliday(entId: number) {

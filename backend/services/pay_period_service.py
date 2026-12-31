@@ -90,11 +90,11 @@ def _holiday_detail(snapshot):
                 hours = it["external"].get("hours_treatment")
                 parts.append(f"{label}: PROVIDER {it['external'].get('reference')}"
                              f"{'; holiday hours ' + hours if hours else ''}"
-                             f"{'; carried from ' + pay['carried_from'] if pay.get('carried_from') else ''}"
+                             f"{'; carried from ' + pay['carried_from'] + ' (overdue)' if pay.get('carried_from') else ''}"
                              f" -> {pay.get('holiday_pay')}")
                 continue
             how = (it.get("decision") or {}).get("path") or ""
-            carried = f"; carried from {pay['carried_from']}" if pay.get("carried_from") else ""
+            carried = f"; carried from {pay['carried_from']} (overdue)" if pay.get("carried_from") else ""
             parts.append(f"{label}: {how}; {pay.get('window_start')}..{pay.get('window_end')}; "
                          f"{pay.get('formula') or ''}{carried} -> {pay.get('holiday_pay')}")
     return " | ".join(parts)
@@ -193,13 +193,22 @@ class PayPeriodService:
         ids |= {t.user_id for t in self._store_entries_q(p.location_id, lo, hi).all()}
         # Holiday pay payable here, even with no shift (ESA Part X)
         from models import HolidayEntitlement
-        # ... including payments carried forward from settled periods (R11): recent dates count too.
-        lo_d = p.start_date - timedelta(days=120)
         ids |= {e.user_id for e in HolidayEntitlement.query.filter(
             HolidayEntitlement.pay_location_id == p.location_id,
-            db.or_(HolidayEntitlement.holiday_date.between(lo_d, p.end_date),
-                   HolidayEntitlement.substitute_date.between(lo_d, p.end_date),
-                   HolidayEntitlement.external_pay_date.between(lo_d, p.end_date))).all()}
+            db.or_(HolidayEntitlement.holiday_date.between(p.start_date, p.end_date),
+                   HolidayEntitlement.substitute_date.between(p.start_date, p.end_date),
+                   HolidayEntitlement.external_pay_date.between(p.start_date, p.end_date))).all()}
+        # ... and anyone with a payment still owed from before, however long ago (R11; review Dec 31):
+        # it is carried into this period, so they must be on its list or closing would drop it.
+        from services.holiday_service import HolidayService
+        hs = HolidayService()
+        for e in HolidayEntitlement.query.filter(HolidayEntitlement.pay_location_id == p.location_id,
+                                                 HolidayEntitlement.holiday_date < p.start_date,
+                                                 HolidayEntitlement.user_id.notin_(ids or [0])).all():
+            if e.user_id in ids or not any(d < p.start_date for d in hs._unpaid_dates(e, hs._employment_end(e))):
+                continue
+            if any(pay for it in hs.period_items(p, e.user_id) for pay in it["payable"]):
+                ids.add(e.user_id)
         return sorted(ids)
 
     @staticmethod

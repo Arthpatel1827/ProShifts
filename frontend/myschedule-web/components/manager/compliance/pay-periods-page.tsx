@@ -14,7 +14,7 @@ import {
 } from "@/lib/api/compliance";
 import { useQuery } from "@/lib/hooks/use-query";
 import { cn } from "@/lib/utils";
-import { HolidayDialog, PeriodHolidaysCard, UpcomingHolidaysCard } from "./holiday-review";
+import { HolidayDialog, OutstandingHolidaysCard, PeriodHolidaysCard, UpcomingHolidaysCard } from "./holiday-review";
 
 /**
  * Pay periods: review each employee's timesheet (scheduled vs worked, overtime, breaks,
@@ -54,6 +54,7 @@ export default function PayPeriodsPage() {
     return (
         <div className="space-y-5">
             {periods.error && <ErrorState message={periods.error.message} onRetry={periods.refetch} />}
+            {locationId && canApprove && <OutstandingHolidaysCard locationId={locationId} onOpen={setHoliday} refreshKey={holidayKey} />}
             {locationId && <UpcomingHolidaysCard locationId={locationId} onOpen={setHoliday} refreshKey={holidayKey} />}
             <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Pay period">
                 {periods.data?.periods.map((x) => (

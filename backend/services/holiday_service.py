@@ -826,9 +826,10 @@ class HolidayService:
             sub_in = inside(ent.substitute_date)
             worked_here = in_period and any(loc == p.location_id for _, loc, _ in
                                             self._company_entries(ent.comp_id, user_id, ent.holiday_date, ent.holiday_date))
-            recent = p.start_date - timedelta(days=120)
-            maybe_carried = pays_here and any(d is not None and recent <= d < p.start_date for d in
-                                              (ent.holiday_date, ent.substitute_date, ent.external_pay_date, emp_end))
+            # A payment still owed from before this period may be carried into it (R11), however long
+            # ago it was due: no lookback window. Only parts not yet paid in an approved timesheet count.
+            maybe_carried = pays_here and (p.period_id in (ent.holiday_period_id, ent.substitute_period_id) or any(
+                d < p.start_date for d in self._unpaid_dates(ent, emp_end)))
             if not (worked_here or (pays_here and (in_period or sub_in or ext_in or inside(emp_end) or maybe_carried))):
                 continue
             ev = self.evaluate(ent, ctx, now)
@@ -861,6 +862,9 @@ class HolidayService:
                                 "window_end": lb.get("window_end"), "formula": lb.get("formula") or comp.get("formula"),
                                 "fingerprint": lb.get("fingerprint"), "provider_reference": comp.get("reference"),
                                 "carried_from": carried.isoformat() if carried else None,
+                                "due_date": (carried or tzu.parse_date(comp.get("pay_date"))).isoformat()
+                                if (carried or comp.get("pay_date")) else None,
+                                "overdue": carried is not None,
                                 "already_paid_in_period": already if already and already != p.period_id else None})
                 if already and already != p.period_id:
                     continue
@@ -901,13 +905,86 @@ class HolidayService:
             if frozen and not (frozen.start_date <= natural <= frozen.end_date) and frozen.location_id == ent.pay_location_id:
                 return frozen.start_date, natural                  # carried, then approved there
             return natural, None
-        cur = natural
-        for _ in range(120):
+        # No limit on how many settled periods it passes: pay periods are finite, and a payment
+        # still owed must reach the first period that can take it, however late (review, Dec 31).
+        cur, hops = natural, 0
+        while True:
             p = self._settled_period(ent.pay_location_id, cur, ent.user_id)
             if not p:
                 break
-            cur = p.end_date + timedelta(days=1)
+            cur, hops = p.end_date + timedelta(days=1), hops + 1
+            if hops > 100000:                                  # a corrupt calendar, never a normal case
+                raise RuntimeError(f"Pay periods after {natural} don't end; check the pay calendar.")
         return cur, (natural if cur != natural else None)
+
+    @staticmethod
+    def _unpaid_dates(ent, emp_end=None):
+        """The dates a not-yet-paid part of this entitlement could be due on: holiday, provider pay
+        date and employment end for the holiday part; the substitute day for the substitute part."""
+        out = []
+        if not ent.holiday_period_id:
+            out += [ent.holiday_date, ent.external_pay_date, emp_end]
+        if not ent.substitute_period_id:
+            out.append(ent.substitute_date)
+        return [d for d in out if d is not None]
+
+    def outstanding(self, *, caller_user_id, location_id, as_of=None, now=None):
+        """Every holiday obligation of this pay store still unresolved on `as_of`: an amount owed and
+        not yet in an approved timesheet, or a holiday still waiting for a decision. Nothing drops
+        off this list with time; it is resolved only by approval (paid) or a decision (not owed).
+        Each line has its original due date, how long it has been outstanding and where it is paid;
+        `overdue` means the pay run it belonged to was already approved or closed without it."""
+        from services.pay_period_service import PayPeriodService
+        assert_can_view(caller_user_id, location_id)
+        if _role(_employment_at(caller_user_id, location_id)) not in APPROVER_ROLES:
+            raise PermissionError("Outstanding holiday payments are visible to managers and above at the pay store")
+        tz = tzu.location_tz_by_id(location_id)
+        if isinstance(as_of, str):
+            as_of = tzu.parse_date(as_of)
+            if not as_of:
+                raise ValueError("as_of must be YYYY-MM-DD")
+        as_of = as_of or tzu.local_today(tz)
+        pps = PayPeriodService()
+        p_now = pps.period_for(location_id, as_of)
+        rows = []
+        for ent in HolidayEntitlement.query.filter(HolidayEntitlement.pay_location_id == location_id,
+                                                   HolidayEntitlement.holiday_date <= as_of).order_by(
+                HolidayEntitlement.holiday_date, HolidayEntitlement.user_id).all():
+            if not self._unpaid_dates(ent):
+                continue
+            ev = self.evaluate(ent, (location_id, p_now.start_date, p_now.end_date, ent.user_id), now)
+            base = {"ent_id": ent.ent_id, "user_id": ent.user_id, "name": ev["name"],
+                    "holiday_name": ent.holiday_name, "holiday_date": ent.holiday_date.isoformat(),
+                    "employment_ended": (self._employment_end(ent) or None) and self._employment_end(ent).isoformat()}
+            if ev["status"] == "not_owed":
+                continue
+            undecided = ent.external_amount is None and (ev["decision_actions"] or ev["decision"]["status"] == "needs_review")
+            if undecided and not ent.holiday_period_id:
+                rows.append({**base, "part": "decision", "status": "needs_decision", "amount": None,
+                             "due_date": ent.holiday_date.isoformat(),
+                             "days_outstanding": (as_of - ent.holiday_date).days,
+                             # Overdue once the holiday's own pay run was approved or closed without it.
+                             "overdue": self._settled_period(location_id, ent.holiday_date, ent.user_id) is not None,
+                             "pays_in_period": None,
+                             "actions": (ev["decision_actions"] or ev["decision"]["missing"] or [])[:3]})
+                continue
+            for part, comp, col in (("holiday", ev["holiday_component"], "holiday_period_id"),
+                                    ("substitute", ev["substitute_component"], "substitute_period_id")):
+                if not comp or getattr(ent, col) or comp.get("planned") or not comp.get("pay_date"):
+                    continue
+                due = tzu.parse_date(comp["pay_date"])
+                if due > as_of:
+                    continue
+                eff, carried = self.effective_pay_date(ent, part, due)
+                start, end = pps.bounds_for(location_id, eff)
+                rows.append({**base, "part": part, "status": comp.get("status"), "amount": comp.get("holiday_pay"),
+                             "due_date": due.isoformat(), "days_outstanding": (as_of - due).days,
+                             "overdue": carried is not None,            # its own pay run went without it
+                             "carried_from": carried.isoformat() if carried else None,
+                             "pays_in_period": {"start_date": start.isoformat(), "end_date": end.isoformat()},
+                             "actions": (comp.get("actions") or [])[:3]})
+        return {"as_of": as_of.isoformat(), "location_id": location_id, "outstanding": rows,
+                "total_owed": str(sum((Decimal(r["amount"]) for r in rows if r["amount"] is not None), Decimal("0.00")))}
 
     def _owner_if_settled(self, caller_user_id, ent, d):
         """A change aimed at a closed pay period is a late adjustment: owners and GMs only (R11)."""

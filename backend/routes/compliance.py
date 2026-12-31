@@ -215,6 +215,13 @@ def list_holidays():
                                       start=request.args.get("start"), end=request.args.get("end")))
 
 
+@router.get("/holidays/outstanding")
+@jwt_required()
+def outstanding_holidays():
+    return _run(lambda: holidays.outstanding(caller_user_id=_me(), location_id=_location(),
+                                             as_of=request.args.get("as_of")))
+
+
 @router.get("/holidays/<int:ent_id>")
 @jwt_required()
 def get_holiday(ent_id):
