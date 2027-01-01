@@ -10,6 +10,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export COMPOSE_PROJECT_NAME=proshifts-smoke
+# Spare host ports (deploy/compose.smoke.yml): 18080 = web, 18081 = API.
+export COMPOSE_FILE=docker-compose.yml:deploy/compose.smoke.yml
+WEB=http://localhost:18080
+export API=http://localhost:18081
 
 if [ -e .env ]; then
   echo "A .env already exists here. Run this in a clean checkout, never next to a real installation." >&2
@@ -30,7 +34,7 @@ trap cleanup EXIT
 python3 - <<'EOF'
 import secrets
 pairs = {
-    "WEB_ADDRESS": ":80", "API_ADDRESS": ":8080", "WEB_ORIGIN": "http://localhost", "COOKIE_SECURE": "false",
+    "WEB_ADDRESS": ":80", "API_ADDRESS": ":8080", "WEB_ORIGIN": "http://localhost:18080", "COOKIE_SECURE": "false",
     "POSTGRES_PASSWORD": secrets.token_urlsafe(32), "JWT_SECRET_KEY": secrets.token_urlsafe(48),
     "KIOSK_PIN_SECRET": secrets.token_urlsafe(48), "EMAIL_SENDING_ENABLED": "false",
 }
@@ -57,10 +61,10 @@ echo "current=$current heads=$heads"
 test -n "$current" && test "$current" = "$heads"
 
 step "3. API health through Caddy (database and Redis both answer)"
-curl -fsS http://localhost:8080/health | tee /dev/stderr | json 'd["database"] and d["redis"]' | grep -qx True
+curl -fsS $API/health | tee /dev/stderr | json 'd["database"] and d["redis"]' | grep -qx True
 
 step "4. Web app through Caddy"
-test "$(curl -s -o /dev/null -w '%{http_code}' http://localhost/login)" = 200
+test "$(curl -s -o /dev/null -w '%{http_code}' $WEB/login)" = 200
 echo "/login 200"
 
 step "5. Demo data, then sign in and read the owner's pay periods"
@@ -75,23 +79,23 @@ EOF
 login() {
   python3 - <<'EOF'
 import json, os, urllib.request
-req = urllib.request.Request("http://localhost:8080/auth/login", method="POST",
+req = urllib.request.Request(os.environ["API"] + "/auth/login", method="POST",
     data=json.dumps({"email": "owner.smoke@example.org", "password": os.environ["DEMO_PW"]}).encode(),
     headers={"Content-Type": "application/json"})
 print(json.load(urllib.request.urlopen(req))["access_token"])
 EOF
 }
 TOKEN=$(login)
-loc=$(curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8080/auth/me | json 'd["user"].get("location_id") or d["user"].get("primary_location_id") or ""')
+loc=$(curl -fsS -H "Authorization: Bearer $TOKEN" $API/auth/me | json 'd["user"].get("location_id") or d["user"].get("primary_location_id") or ""')
 echo "signed in; location ${loc:-not in /auth/me}"
 if [ -z "$loc" ]; then
   loc=$(docker compose exec -T api python -c "from app import app
 from models import Location
 with app.app_context(): print(Location.query.order_by(Location.loc_id).first().loc_id)" | tail -1)
 fi
-curl -fsS -H "Authorization: Bearer $TOKEN" "http://localhost:8080/compliance/pay-periods?location_id=$loc" \
+curl -fsS -H "Authorization: Bearer $TOKEN" "$API/compliance/pay-periods?location_id=$loc" \
   | json '"pay periods: " + str(len(d["periods"]))'
-curl -fsS -H "Authorization: Bearer $TOKEN" "http://localhost:8080/compliance/holidays/outstanding?location_id=$loc" \
+curl -fsS -H "Authorization: Bearer $TOKEN" "$API/compliance/holidays/outstanding?location_id=$loc" \
   | json '"outstanding holiday obligations endpoint: " + str(len(d["outstanding"])) + " rows"'
 
 step "6. Background worker is running its timers"
@@ -102,7 +106,7 @@ docker compose down
 docker compose up -d --wait --wait-timeout 420
 test "$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq migrate)")" = 0
 TOKEN=$(login)
-curl -fsS -H "Authorization: Bearer $TOKEN" http://localhost:8080/auth/me >/dev/null
+curl -fsS -H "Authorization: Bearer $TOKEN" $API/auth/me >/dev/null
 echo "demo owner still signs in after the restart"
 
 step "All Compose smoke checks passed"
