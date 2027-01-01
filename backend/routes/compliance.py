@@ -3,7 +3,9 @@
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt_identity, jwt_required
 
+from extensions import db
 from services.compliance_service import ComplianceService
+from services.holiday_service import ConflictError
 
 router = Blueprint("compliance", __name__, url_prefix="/compliance")
 svc = ComplianceService()
@@ -16,6 +18,9 @@ def _run(fn, ok=200):
         return jsonify({"error": str(e)}), 403
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
+    except ConflictError as e:
+        db.session.rollback()
+        return jsonify({"error": str(e), "conflict": True}), 409
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
 
@@ -185,6 +190,12 @@ def export_pay_period(period_id):
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+@router.get("/pay-periods/<int:period_id>/exports")
+@jwt_required()
+def pay_period_exports(period_id):
+    return _run(lambda: periods.exports(caller_user_id=_me(), period_id=period_id))
+
+
 # ── Manager dashboard (milestone 5) ─────────────────────────────────────────────
 from services.compliance_dashboard_service import ComplianceDashboardService  # noqa: E402
 
@@ -195,3 +206,106 @@ dashboard = ComplianceDashboardService()
 @jwt_required()
 def compliance_dashboard():
     return _run(lambda: dashboard.get(caller_user_id=_me(), location_id=_location()))
+
+
+# ── Public holidays (milestone 7, ESA Part X) ───────────────────────────────────
+from services.holiday_service import HolidayService  # noqa: E402
+
+holidays = HolidayService()
+
+
+@router.get("/holidays")
+@jwt_required()
+def list_holidays():
+    return _run(lambda: holidays.list(caller_user_id=_me(), location_id=_location(),
+                                      start=request.args.get("start"), end=request.args.get("end")))
+
+
+@router.get("/holidays/outstanding")
+@jwt_required()
+def outstanding_holidays():
+    return _run(lambda: holidays.outstanding(caller_user_id=_me(), location_id=_location(),
+                                             as_of=request.args.get("as_of"), include=request.args.get("include")))
+
+
+@router.post("/holidays/<int:ent_id>/settlement")
+@jwt_required()
+def holiday_settlement(ent_id):
+    return _run(lambda: holidays.settle(caller_user_id=_me(), ent_id=ent_id, data=request.get_json(silent=True) or {}))
+
+
+@router.get("/holidays/<int:ent_id>")
+@jwt_required()
+def get_holiday(ent_id):
+    return _run(lambda: holidays.get(caller_user_id=_me(), ent_id=ent_id))
+
+
+@router.put("/holidays/<int:ent_id>/decision")
+@jwt_required()
+def holiday_decision(ent_id):
+    return _run(lambda: holidays.record_decision(caller_user_id=_me(), ent_id=ent_id,
+                                                 data=request.get_json(silent=True) or {}))
+
+
+@router.put("/holidays/<int:ent_id>/substitute")
+@jwt_required()
+def holiday_substitute(ent_id):
+    return _run(lambda: holidays.set_substitute(caller_user_id=_me(), ent_id=ent_id,
+                                                data=request.get_json(silent=True) or {}))
+
+
+@router.put("/holidays/<int:ent_id>/external")
+@jwt_required()
+def holiday_external(ent_id):
+    return _run(lambda: holidays.resolve_external(caller_user_id=_me(), ent_id=ent_id,
+                                                  data=request.get_json(silent=True) or {}))
+
+
+@router.get("/holidays/<int:ent_id>/statement")
+@jwt_required()
+def holiday_statement(ent_id):
+    try:
+        html = holidays.statement_html(caller_user_id=_me(), ent_id=ent_id,
+                                       version=request.args.get("version", type=int))
+    except PermissionError as e:
+        return jsonify({"error": str(e)}), 403
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    return Response(html, mimetype="text/html")
+
+
+@router.get("/holiday-earnings")
+@jwt_required()
+def list_holiday_earnings():
+    return _run(lambda: holidays.list_earnings(caller_user_id=_me(), location_id=_location(),
+                                               user_id=request.args.get("user_id", type=int)))
+
+
+@router.post("/holiday-earnings")
+@jwt_required()
+def add_holiday_earnings():
+    return _run(lambda: holidays.add_earnings(caller_user_id=_me(), location_id=_location(),
+                                              data=request.get_json(silent=True) or {}), ok=201)
+
+
+@router.post("/holiday-earnings/<int:record_id>/void")
+@jwt_required()
+def void_holiday_earnings(record_id):
+    return _run(lambda: holidays.void_earnings(caller_user_id=_me(), record_id=record_id,
+                                               reason=(request.get_json(silent=True) or {}).get("reason")))
+
+
+# ── Primary payroll store (M7.1, owner/GM) ───────────────────────────────────────
+@router.get("/payroll-stores")
+@jwt_required()
+def list_payroll_stores():
+    return _run(lambda: holidays.list_payroll_stores(caller_user_id=_me(), location_id=_location(),
+                                                     user_id=request.args.get("user_id", type=int)))
+
+
+@router.post("/payroll-stores")
+@jwt_required()
+def set_payroll_store():
+    return _run(lambda: holidays.set_payroll_store(caller_user_id=_me(), data=request.get_json(silent=True) or {}))

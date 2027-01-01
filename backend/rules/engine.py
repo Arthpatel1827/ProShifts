@@ -175,14 +175,18 @@ def evaluate_week(*, employee: EmployeeFacts, policy: PolicyFacts, tz: ZoneInfo,
     if not ot_applies:
         res.overtime_exempt_reason = f"{cls.replace('_', ' ')} (O. Reg. 285/01 s. 8)"
     running = 0.0
+    premium_ids = {x.entry_id for x in entries if x.premium}
     for s, e, eid in sorted(week_spans):
         m = _minutes(s, e)
+        if eid in premium_ids:
+            res.premium_minutes += m       # ESA s. 31: premium-pay hours are not overtime hours
+            continue
         if ot_applies and running + m > threshold:
             over = running + m - max(running, threshold)
             res.overtime_by_entry[eid] = res.overtime_by_entry.get(eid, 0.0) + over
         running += m
     res.overtime_minutes = sum(res.overtime_by_entry.values())
-    res.regular_minutes = res.worked_minutes - res.overtime_minutes
+    res.regular_minutes = res.worked_minutes - res.overtime_minutes - res.premium_minutes
     if res.overtime_minutes > 0:
         add("ON.OT.WEEKLY", "info", "Overtime worked",
             f"{res.worked_minutes / 60:.2f} hours worked; {res.overtime_minutes / 60:.2f} hours over "

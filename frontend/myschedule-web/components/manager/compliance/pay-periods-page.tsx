@@ -14,6 +14,7 @@ import {
 } from "@/lib/api/compliance";
 import { useQuery } from "@/lib/hooks/use-query";
 import { cn } from "@/lib/utils";
+import { HolidayDialog, OutstandingHolidaysCard, PeriodHolidaysCard, UpcomingHolidaysCard } from "./holiday-review";
 
 /**
  * Pay periods: review each employee's timesheet (scheduled vs worked, overtime, breaks,
@@ -32,6 +33,8 @@ export default function PayPeriodsPage() {
     const [busy, setBusy] = useState<string | null>(null);
     const [reopening, setReopening] = useState(false);
     const [open, setOpen] = useState<Timesheet | null>(null);
+    const [holiday, setHoliday] = useState<number | null>(null);
+    const [holidayKey, setHolidayKey] = useState(0);
 
     async function act(key: string, fn: () => Promise<unknown>, done: string) {
         setBusy(key);
@@ -51,6 +54,8 @@ export default function PayPeriodsPage() {
     return (
         <div className="space-y-5">
             {periods.error && <ErrorState message={periods.error.message} onRetry={periods.refetch} />}
+            {locationId && canApprove && <OutstandingHolidaysCard locationId={locationId} onOpen={setHoliday} refreshKey={holidayKey} />}
+            {locationId && <UpcomingHolidaysCard locationId={locationId} onOpen={setHoliday} refreshKey={holidayKey} />}
             <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Pay period">
                 {periods.data?.periods.map((x) => (
                     <button key={x.period_id} role="radio" aria-checked={x.period_id === periodId} onClick={() => setPick(x.period_id)}
@@ -96,7 +101,8 @@ export default function PayPeriodsPage() {
                                         <th className="px-4 py-2">Employee</th>
                                         <th className="px-4 py-2 text-right">Scheduled</th><th className="px-4 py-2 text-right">Worked</th>
                                         <th className="px-4 py-2 text-right">Regular</th><th className="px-4 py-2 text-right">Overtime</th>
-                                        <th className="px-4 py-2 text-right">Payable</th><th className="px-4 py-2">Needs attention</th><th className="px-4 py-2" />
+                                        <th className="px-4 py-2 text-right">Payable</th><th className="px-4 py-2 text-right">Holiday $</th>
+                                        <th className="px-4 py-2 text-right">Total $</th><th className="px-4 py-2">Needs attention</th><th className="px-4 py-2" />
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-border">
@@ -108,6 +114,11 @@ export default function PayPeriodsPage() {
                                             <td className="px-4 py-2 text-right tabular-nums">{t.regular_hours.toFixed(2)}</td>
                                             <td className="px-4 py-2 text-right tabular-nums">{t.overtime_hours.toFixed(2)}</td>
                                             <td className="px-4 py-2 text-right tabular-nums font-medium">{t.payable_hours.toFixed(2)}</td>
+                                            <td className="px-4 py-2 text-right tabular-nums">{t.holiday_pay && Number(t.holiday_pay) ? `$${t.holiday_pay}` : "—"}
+                                                {!!t.holiday_blockers?.length && <div className="text-xs text-warning">+ holiday pay in review</div>}</td>
+                                            <td className="px-4 py-2 text-right tabular-nums">{t.total_pay ? `$${t.total_pay}` : "—"}
+                                                {t.total_pay && !t.approved && !!t.holiday_blockers?.length && <div className="text-xs text-warning" title="Excludes public holiday pay still in review">provisional</div>}
+                                                {t.approved && t.changed_since_approval && <div className="text-xs text-warning" title={`Approved total $${t.approved_totals?.total_pay}`}>approved ${t.approved_totals?.total_pay}</div>}</td>
                                             <td className="px-4 py-2"><Attention t={t} /></td>
                                             <td className="px-4 py-2 text-right">
                                                 {t.approved ? (
@@ -115,8 +126,8 @@ export default function PayPeriodsPage() {
                                                         {!closed && canApprove && <Button size="sm" variant="ghost" onClick={() => act(`u${t.user_id}`, () => unapproveTimesheet(p!.period_id, t.user_id), "Approval removed")}><RotateCcw /></Button>}
                                                     </span>
                                                 ) : !closed && canApprove ? (
-                                                    <Button size="sm" variant="outline" disabled={busy === `a${t.user_id}` || t.missing_punches.length > 0}
-                                                            title={t.missing_punches.length ? "Fix the missing clock-out first (Timesheets page)" : undefined}
+                                                    <Button size="sm" variant="outline" disabled={busy === `a${t.user_id}` || t.can_approve === false}
+                                                            title={t.can_approve === false ? (t.approval_blockers ?? [])[0] : undefined}
                                                             onClick={() => act(`a${t.user_id}`, () => approveTimesheet(p!.period_id, t.user_id), `${t.name} approved`)}>
                                                         Approve
                                                     </Button>
@@ -137,7 +148,12 @@ export default function PayPeriodsPage() {
                     )}
                 </Card>
             )}
+            {detail.data && <PeriodHolidaysCard timesheets={detail.data.timesheets} onOpen={setHoliday} />}
             <TimesheetDialog sheet={open} onClose={() => setOpen(null)} />
+            {locationId && (
+                <HolidayDialog key={holiday ?? 0} entId={holiday} locationId={locationId} canDecide={canApprove} canRecordEarnings={isOwner}
+                               onClose={() => setHoliday(null)} onChanged={() => { setHolidayKey((k) => k + 1); detail.refetch(); }} />
+            )}
             {reopening && p && (
                 <ReopenDialog onClose={() => setReopening(false)}
                               onSave={(reason) => act("reopen", () => reopenPayPeriod(p.period_id, reason), "Pay period reopened").then(() => setReopening(false))} />
@@ -152,6 +168,7 @@ function Attention({ t }: { t: Timesheet }) {
     if (t.open_exceptions) items.push([`${t.open_exceptions} exception${t.open_exceptions > 1 ? "s" : ""}`, "warning"]);
     if (t.unresolved_compliance) items.push([`${t.unresolved_compliance} rule issue${t.unresolved_compliance > 1 ? "s" : ""}`, "warning"]);
     if (t.manager_corrections) items.push([`${t.manager_corrections} correction${t.manager_corrections > 1 ? "s" : ""}`, "warning"]);
+    if (t.holiday_blockers?.length) items.push(["Public holiday: review", "danger"]);
     if (!items.length) return <span className="text-xs text-muted-foreground">—</span>;
     return <div className="flex flex-wrap gap-1">{items.map(([label, tone]) => <Badge key={label} tone={tone}>{label}</Badge>)}</div>;
 }
@@ -162,16 +179,37 @@ function TimesheetDialog({ sheet, onClose }: { sheet: Timesheet | null; onClose:
                 description={sheet ? `${sheet.worked_hours} h worked, ${sheet.overtime_hours} h overtime, ${sheet.unpaid_eating_minutes} min unpaid eating periods` : undefined}>
             {sheet && (
                 <div className="space-y-4 text-sm">
+                    {sheet.total_pay && (
+                        <p className="rounded-md bg-muted/50 px-3 py-2 text-xs tabular-nums">
+                            {sheet.approved ? "Recalculated now: " : sheet.holiday_blockers?.length ? "Provisional: " : ""}
+                            Regular ${sheet.regular_pay} · Overtime ${sheet.overtime_pay} · Holiday premium ${sheet.premium_pay} ({sheet.premium_hours ?? 0} h at 1.5×)
+                            · Public holiday pay ${sheet.holiday_pay} · <b>Total ${sheet.total_pay}</b>
+                        </p>
+                    )}
+                    {sheet.approved && sheet.approved_totals && (
+                        <p className={`rounded-md px-3 py-2 text-xs tabular-nums ${sheet.changed_since_approval ? "border border-warning/40 bg-warning/10" : "bg-muted/50"}`}>
+                            <b>Approved{sheet.approved_at ? ` ${new Date(sheet.approved_at).toLocaleDateString()}` : ""}</b> (what the payroll export uses):
+                            Regular ${sheet.approved_totals.regular_pay ?? "—"} · Overtime ${sheet.approved_totals.overtime_pay ?? "—"} · Premium ${sheet.approved_totals.premium_pay ?? "—"}
+                            · Public holiday pay ${sheet.approved_totals.holiday_pay ?? "—"} · <b>Total ${sheet.approved_totals.total_pay ?? "—"}</b>
+                            {sheet.changed_since_approval && " — the records changed since approval; unapprove and approve again to update it."}
+                        </p>
+                    )}
+                    {!sheet.approved && !!sheet.approval_blockers?.length && (
+                        <ul className="rounded-md border border-warning/40 bg-warning/10 p-3 text-xs">
+                            {sheet.approval_blockers.map((b, i) => <li key={i}>{b}</li>)}</ul>
+                    )}
                     <table className="w-full">
-                        <thead className="text-left text-xs text-muted-foreground"><tr><th>Date</th><th>In</th><th>Out</th><th className="text-right">Worked</th><th className="text-right">OT</th></tr></thead>
+                        <thead className="text-left text-xs text-muted-foreground"><tr><th>Date</th><th>In</th><th>Out</th><th className="pl-3 text-right">Worked</th><th className="pl-3 text-right" title="Actual minutes worked / payable minutes after rounding">Actual / payable min</th><th className="pl-3 text-right">OT</th></tr></thead>
                         <tbody>
                             {sheet.entries.map((e) => (
                                 <tr key={e.entry_id} className="border-t border-border">
-                                    <td className="py-1">{e.date}</td>
+                                    <td className="py-1">{e.date}{e.holiday && <Badge tone="info" className="ml-1">{e.holiday}{e.premium_hours ? " 1.5×" : ""}</Badge>}</td>
                                     <td>{new Date(e.clock_in).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}</td>
                                     <td>{new Date(e.clock_out).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}{e.auto_punched_out && <Badge tone="danger" className="ml-1">auto</Badge>}{e.corrected && <Badge tone="warning" className="ml-1">corrected</Badge>}</td>
-                                    <td className="text-right tabular-nums">{e.worked_hours.toFixed(2)}</td>
-                                    <td className="text-right tabular-nums">{e.overtime_hours.toFixed(2)}</td>
+                                    <td className="pl-3 text-right tabular-nums">{e.worked_hours.toFixed(2)}</td>
+                                    <td className={`pl-3 text-right tabular-nums whitespace-nowrap ${e.payable_minutes !== undefined && e.payable_minutes !== e.actual_minutes ? "text-warning" : ""}`}>
+                                        {e.actual_minutes ?? "—"} / {e.payable_minutes ?? "—"}</td>
+                                    <td className="pl-3 text-right tabular-nums">{e.overtime_hours.toFixed(2)}</td>
                                 </tr>
                             ))}
                         </tbody>

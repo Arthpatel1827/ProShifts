@@ -150,6 +150,11 @@ class Employment(db.Model):
     classification_basis        = db.Column(Text, nullable=True)
     classification_confirmed_by = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
     classification_confirmed_at = db.Column(DateTime(timezone=True), nullable=True)
+    # How vacation pay is paid (ESA s. 36), for the public holiday lookback (s. 24(1)(b)).
+    # each_pay: paid as it accrues, at vacation_pay_percent of wages; when_taken: paid when vacation
+    # is taken (needs a verified record); NULL: unknown, so holiday pay goes to review.
+    vacation_pay_method  = db.Column(Text, nullable=True)
+    vacation_pay_percent = db.Column(db.Numeric(5, 2), nullable=True)
 
     user     = db.relationship("AppUser",  back_populates="employments", foreign_keys=[user_id])
     company  = db.relationship("Company",  back_populates="employments")
@@ -398,6 +403,9 @@ class LaborPolicy(db.Model):
     # ── Pay periods ──
     pay_frequency         = db.Column(Text, nullable=False, default="biweekly", server_default="biweekly")  # weekly | biweekly
     pay_period_anchor     = db.Column(Date, nullable=True)   # the first day of any one period; NULL = default
+    # From this date ProShifts holds complete time and pay records for this store. Earlier lookback
+    # days need a verified earnings record (public holiday pay, ESA s. 24); NULL = not set yet.
+    holiday_history_start = db.Column(Date, nullable=True)
     updated_by            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
     updated_at            = db.Column(DateTime, nullable=False, default=datetime.utcnow)
 
@@ -481,6 +489,143 @@ class TimesheetApproval(db.Model):
     snapshot    = db.Column(db.JSON, nullable=False)
 
     __table_args__ = (UniqueConstraint("period_id", "user_id", name="uq_timesheet_approval_period_user"),)
+
+
+class HolidayEntitlement(db.Model):
+    """One employee's Ontario public holiday under one employer (ESA Part X): the facts a reviewer
+    established, the decision, the substitute day, and, once a pay period is approved, the frozen
+    result. One row per employer, employee and holiday, whatever the number of stores."""
+    __tablename__ = "holiday_entitlement"
+
+    ent_id          = db.Column(BigInteger, primary_key=True)
+    comp_id         = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id         = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="RESTRICT"), nullable=False, index=True)
+    pay_location_id = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="RESTRICT"), nullable=False, index=True)
+    holiday_date    = db.Column(Date, nullable=False)
+    holiday_name    = db.Column(Text, nullable=False)
+    facts           = db.Column(db.JSON, nullable=False, default=dict)
+    decided_by      = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    decided_at      = db.Column(DateTime, nullable=True)
+    history         = db.Column(db.JSON, nullable=False, default=list)
+    # Substitute day (ss. 27-30): the day, when the written statement was actually given, and an
+    # electronic or written agreement (made before the holiday) extending the limit to 12 months.
+    substitute_date          = db.Column(Date, nullable=True)
+    statement_given_on       = db.Column(Date, nullable=True)
+    extension_agreement_date = db.Column(Date, nullable=True)
+    # A payroll provider's calculation, used instead of ProShifts' when recorded.
+    external_amount    = db.Column(db.Numeric(10, 2), nullable=True)
+    external_reference = db.Column(Text, nullable=True)
+    external_by        = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    external_at        = db.Column(DateTime, nullable=True)
+    # M7.1: the provider amount is public holiday pay only, paid on this date (default: the holiday)
+    # at the pay store; hours worked on the holiday are paid as the provider says (premium | regular).
+    external_pay_date        = db.Column(Date, nullable=True)
+    external_hours_treatment = db.Column(Text, nullable=True)
+    # Frozen when the pay period that pays each part is approved; cleared on unapproval.
+    holiday_period_id    = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="SET NULL"), nullable=True)
+    substitute_period_id = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="SET NULL"), nullable=True)
+    frozen     = db.Column(db.JSON, nullable=True)
+    created_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("comp_id", "user_id", "holiday_date", name="uq_holiday_entitlement"),
+                      db.Index("ix_holiday_entitlement_pay_store_date", "pay_location_id", "holiday_date"))
+
+
+class PayrollExport(db.Model):
+    """Review Jan 1 (P01): every payroll CSV produced for a closed pay period, kept as issued.
+    A repeat export with identical content returns the stored file; a different one (after a
+    reopen) is the next version and names the version it replaces. `obligations` lists each
+    holiday payment in the file by its stable obligation id (entitlement:part) and amount."""
+    __tablename__ = "payroll_export"
+
+    export_id   = db.Column(BigInteger, primary_key=True)
+    period_id   = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="RESTRICT"), nullable=False, index=True)
+    version     = db.Column(db.Integer, nullable=False)
+    replaces_id = db.Column(BigInteger, db.ForeignKey("payroll_export.export_id", ondelete="RESTRICT"), nullable=True)
+    filename    = db.Column(Text, nullable=False)
+    body_sha256 = db.Column(Text, nullable=False)       # content without the version columns
+    sha256      = db.Column(Text, nullable=False)       # the file exactly as issued
+    content     = db.Column(Text, nullable=False)
+    obligations = db.Column(db.JSON, nullable=False, default=list)
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("period_id", "version", name="uq_payroll_export_version"),)
+
+
+class HolidaySettlement(db.Model):
+    """Review Jan 1 (P01): confirmation that a holiday payment in an export was actually paid,
+    with the provider's reference or a documented external settlement. Never deleted: a reversal
+    is recorded on the row. One active settlement per obligation (entitlement, part)."""
+    __tablename__ = "holiday_settlement"
+
+    settle_id      = db.Column(BigInteger, primary_key=True)
+    ent_id         = db.Column(BigInteger, db.ForeignKey("holiday_entitlement.ent_id", ondelete="RESTRICT"), nullable=False, index=True)
+    part           = db.Column(Text, nullable=False)
+    export_id      = db.Column(BigInteger, db.ForeignKey("payroll_export.export_id", ondelete="RESTRICT"), nullable=False)
+    period_id      = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="RESTRICT"), nullable=False)
+    amount         = db.Column(db.Numeric(10, 2), nullable=True)
+    reference      = db.Column(Text, nullable=True)
+    note           = db.Column(Text, nullable=True)
+    settled_on     = db.Column(Date, nullable=False)
+    recorded_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    recorded_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    reversed_at    = db.Column(DateTime, nullable=True)
+    reversed_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    reversed_reason = db.Column(Text, nullable=True)
+
+    __table_args__ = (CheckConstraint("part IN ('holiday','substitute')", name="ck_holiday_settlement_part"),
+                      CheckConstraint("reference IS NOT NULL OR note IS NOT NULL", name="ck_holiday_settlement_evidence"))
+
+
+class PayrollStoreAssignment(db.Model):
+    """M7.1: the store whose pay periods carry an employee's public holiday pay, for employees with
+    jobs at more than one store of the same employer. Effective-dated and never deleted: a new
+    assignment ends the one before it, so past holidays keep the store that applied then."""
+    __tablename__ = "payroll_store_assignment"
+
+    assign_id      = db.Column(BigInteger, primary_key=True)
+    comp_id        = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id        = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="RESTRICT"), nullable=False, index=True)
+    location_id    = db.Column(BigInteger, db.ForeignKey("location.loc_id", ondelete="RESTRICT"), nullable=False)
+    effective_from = db.Column(Date, nullable=False)
+    effective_to   = db.Column(Date, nullable=True)
+    note           = db.Column(Text, nullable=True)
+    set_by         = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    set_at         = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("comp_id", "user_id", "effective_from", name="uq_payroll_store_from"),
+                      CheckConstraint("effective_to is null or effective_to >= effective_from",
+                                      name="ck_payroll_store_dates"))
+
+
+class HolidayEarningsRecord(db.Model):
+    """Verified earnings ProShifts doesn't hold itself, for the public holiday lookback: regular
+    wages and vacation pay for days before ProShifts kept records (kind "earnings"), or vacation pay
+    paid when vacation was taken (kind "vacation_pay"). Each needs an external reference (the payroll
+    record). Never deleted: voided with a reason, so totals can be traced."""
+    __tablename__ = "holiday_earnings_record"
+
+    record_id          = db.Column(BigInteger, primary_key=True)
+    comp_id            = db.Column(BigInteger, db.ForeignKey("company.comp_id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id            = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="RESTRICT"), nullable=False, index=True)
+    kind               = db.Column(Text, nullable=False)         # earnings | vacation_pay
+    start_date         = db.Column(Date, nullable=False)
+    end_date           = db.Column(Date, nullable=False)
+    regular_wages      = db.Column(db.Numeric(12, 2), nullable=True)   # NULL for vacation_pay records
+    vacation_pay       = db.Column(db.Numeric(12, 2), nullable=False)
+    external_reference = db.Column(Text, nullable=False)
+    note               = db.Column(Text, nullable=True)
+    recorded_by        = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    recorded_at        = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    voided_by          = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    voided_at          = db.Column(DateTime, nullable=True)
+    void_reason        = db.Column(Text, nullable=True)
+
+    __table_args__ = (CheckConstraint("kind in ('earnings', 'vacation_pay')", name="ck_holiday_earnings_kind"),
+                      CheckConstraint("end_date >= start_date", name="ck_holiday_earnings_dates"),
+                      CheckConstraint("vacation_pay >= 0 and (regular_wages is null or regular_wages >= 0)",
+                                      name="ck_holiday_earnings_nonneg"))
 
 
 class KioskDevice(db.Model):

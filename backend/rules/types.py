@@ -37,6 +37,9 @@ class WorkFact:
     shift_id: Optional[int] = None
     location_id: Optional[int] = None
     hourly_rate: Optional[Decimal] = None
+    # Worked on an Ontario public holiday and paid at premium (1.5x): not counted toward the
+    # overtime threshold (ESA s. 31), still counted for hours-of-work limits and rest.
+    premium: bool = False
 
 
 @dataclass(frozen=True)
@@ -104,6 +107,7 @@ class WeekResult:
     rest_break_minutes: float = 0.0
     regular_minutes: float = 0.0
     overtime_minutes: float = 0.0
+    premium_minutes: float = 0.0         # public holiday hours paid at premium (outside overtime, s. 31)
     overtime_by_entry: dict = field(default_factory=dict)   # entry_id -> minutes
     overtime_exempt_reason: Optional[str] = None
     days: list = field(default_factory=list)                 # per ESA "day" (24-hour period)
@@ -116,6 +120,7 @@ class WeekResult:
             "jurisdiction": self.jurisdiction, "ruleset_version": self.ruleset_version,
             "worked_hours": r(self.worked_minutes), "payable_hours": r(self.payable_minutes),
             "regular_hours": r(self.regular_minutes), "overtime_hours": r(self.overtime_minutes),
+            "premium_hours": r(self.premium_minutes),
             "eating_minutes": round(self.eating_minutes), "paid_eating_minutes": round(self.paid_eating_minutes),
             "rest_break_minutes": round(self.rest_break_minutes),
             "overtime_by_entry": {str(k): round(v, 1) for k, v in self.overtime_by_entry.items()},
