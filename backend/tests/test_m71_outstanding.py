@@ -110,10 +110,17 @@ def test_terminated_employee_with_an_outstanding_payment_is_listed_and_paid_once
     row = csv_row(export(w, pid), w.staff_a)
     assert (row["holiday_pay"], row["total_pay"]) == (AMOUNT, AMOUNT)
     assert f"carried from {due}" in row["holiday_detail"] and "overdue" in row["holiday_detail"]
-    # Paid: no longer outstanding, and the next period doesn't pay it again.
-    r = w.client.get(f"/compliance/holidays/outstanding?location_id={w.loc_a}&as_of={target + timedelta(days=30)}",
-                     headers=w.headers(w.owner_a))
-    assert not [o for o in r.get_json()["outstanding"] if o["ent_id"] == ent_id]
+    # Exported is not paid (review Jan 1, P01): listed as exported until settlement is confirmed,
+    # then off the list. The next period never pays it again either way.
+    def listed_now():
+        r = w.client.get(f"/compliance/holidays/outstanding?location_id={w.loc_a}&as_of={target + timedelta(days=1)}",
+                         headers=w.headers(w.owner_a))
+        return [o["lifecycle"] for o in r.get_json()["outstanding"] if o["ent_id"] == ent_id]
+    assert listed_now() == ["exported"]
+    r = w.client.post(f"/compliance/holidays/{ent_id}/settlement", json={
+        "part": "holiday", "reference": "PROV-PAID", "settled_on": target.isoformat()}, headers=w.headers(w.owner_a))
+    assert r.status_code == 200, r.get_json()
+    assert listed_now() == []
     _, nxt = sheet(w, target + timedelta(days=7))
     assert nxt["holiday_pay"] == "0.00"
 
@@ -130,7 +137,12 @@ def test_close_refuses_while_a_carried_payment_for_someone_off_the_list_is_unapp
         pid = PayPeriodService().period_for(w.loc_a, target).period_id
     others_decided(app, w, NYD)
     r = w.client.post(f"/compliance/pay-periods/{pid}/close", headers=w.headers(w.owner_a))
-    assert r.status_code == 400, r.get_json()
+    # Review P09: the exact refusal, naming the person, then a positive control: approve and close.
+    assert r.status_code == 400 and r.get_json()["error"] == "Approve every timesheet first: Sam Staff", r.get_json()
+    approve(w, pid)
+    r = w.client.post(f"/compliance/pay-periods/{pid}/close", headers=w.headers(w.owner_a))
+    assert r.status_code == 200, r.get_json()
+    assert csv_row(export(w, pid), w.staff_a)["holiday_pay"] == AMOUNT
 
 
 def test_undecided_holiday_a_year_old_stays_outstanding_until_decided(app, hw, monkeypatch):

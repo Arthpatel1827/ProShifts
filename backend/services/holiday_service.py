@@ -27,9 +27,9 @@ from decimal import Decimal
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from extensions import db
-from models import (AppUser, Employment, HolidayEarningsRecord, HolidayEntitlement, LaborPolicy, Location,
-                    PayPeriod, PayrollStoreAssignment, Shift, ShiftAssignment, TimeEntry, TimeOffRequest,
-                    TimesheetApproval)
+from models import (AppUser, Employment, HolidayEarningsRecord, HolidayEntitlement, HolidaySettlement, LaborPolicy,
+                    Location, PayPeriod, PayrollExport, PayrollStoreAssignment, Shift, ShiftAssignment, TimeEntry,
+                    TimeOffRequest, TimesheetApproval)
 from rules import holidays as H
 from rules.engine import work_spans
 from services.compliance_service import ComplianceService, _employment_at, _role, assert_can_change, assert_can_view
@@ -739,10 +739,15 @@ class HolidayService:
         return "ready"
 
     def _employment_end(self, ent):
+        """When the employment that covers this holiday ended (None while it continues). Only jobs
+        that had started by the holiday and hadn't ended before it count, so a rehire later, on a
+        new job record, doesn't erase a termination payout that already fell due (review P07)."""
         emps = Employment.query.filter_by(user_id=ent.user_id, comp_id=ent.comp_id).all()
-        if any(e.status == "active" and e.end_date is None for e in emps):
+        covering = [e for e in emps if (e.start_date is None or e.start_date <= ent.holiday_date)
+                    and (e.end_date is None or e.end_date >= ent.holiday_date)] or emps
+        if any(e.status == "active" and e.end_date is None for e in covering):
             return None
-        ends = [e.end_date for e in emps if e.end_date]
+        ends = [e.end_date for e in covering if e.end_date]
         return max(ends) if ends else None
 
     @staticmethod
@@ -756,7 +761,7 @@ class HolidayService:
         hd = ent.holiday_date
         ext_ok = bool(ent.extension_agreement_date and ent.extension_agreement_date < hd)
         deadline = H.substitute_deadline(hd, ext_ok)
-        today = now.date()
+        today = tzu.as_aware_utc(now).astimezone(store_tz(ent.pay_location_id)).date()   # store date (P07)
         sub = {"kind": "substitute", "substitute_date": _d(ent.substitute_date), "deadline": deadline.isoformat(),
                "statement_given_on": _d(ent.statement_given_on), "statements": self._statements(ent),
                "extension_agreement_date": _d(ent.extension_agreement_date), "actions": [], "flags": []}
@@ -835,23 +840,33 @@ class HolidayService:
             ev = self.evaluate(ent, ctx, now)
             hc, sc = ev["holiday_component"], ev["substitute_component"]
             parts = []
-            if pays_here and hc:
-                eff, carried = self.effective_pay_date(ent, "holiday", tzu.parse_date(hc["pay_date"]))
-                if inside(eff):
-                    parts.append(("holiday", hc, carried))
-            if pays_here and sc and not sc.get("planned") and sc.get("pay_date"):
-                eff, carried = self.effective_pay_date(ent, "substitute", tzu.parse_date(sc["pay_date"]))
-                if inside(eff):
-                    parts.append(("substitute", sc, carried))
+            settled_elsewhere = []
+            for part, comp in (("holiday", hc), ("substitute", sc)):
+                if not (pays_here and comp) or (part == "substitute" and (comp.get("planned") or not comp.get("pay_date"))):
+                    continue
+                eff, carried = self.effective_pay_date(ent, part, tzu.parse_date(comp["pay_date"]))
+                if not inside(eff):
+                    continue
+                st = self.settlement(ent.ent_id, part)
+                if st and st.period_id != p.period_id:
+                    # P01: confirmed paid in another period's export: never offered for payment again.
+                    settled_elsewhere.append(part)
+                    continue
+                parts.append((part, comp, carried))
             if not (parts or worked_here or (pays_here and in_period)):
                 continue
             label = f"{ev['name']} — {ev['holiday_name']} {ev['holiday_date']}"
             blockers = []
             decision_here = in_period or sub_in
-            if decision_here and ev["status"] not in ("not_owed",):
+            # P06: routing (primary payroll store) and holiday-hours questions also block the period
+            # that actually pays an amount, carried or not, not only the holiday's own period.
+            def _paid_col(part):
+                return ent.holiday_period_id if part == "holiday" else ent.substitute_period_id
+            pays_now = any(_paid_col(part) in (None, p.period_id) for part, _, _ in parts)
+            if (decision_here or pays_now) and ev["status"] not in ("not_owed",):
                 if ev["decision_actions"]:
                     blockers += [f"{label}: {a}" for a in ev["decision_actions"]]
-                elif ev["decision"]["status"] == "needs_review" and ent.external_amount is None:
+                elif decision_here and ev["decision"]["status"] == "needs_review" and ent.external_amount is None:
                     blockers += [f"{label}: {a}" for a in (ev["decision"]["missing"] or ["needs review"])]
             payable = []
             for part, comp, carried in parts:
@@ -862,8 +877,10 @@ class HolidayService:
                                 "window_end": lb.get("window_end"), "formula": lb.get("formula") or comp.get("formula"),
                                 "fingerprint": lb.get("fingerprint"), "provider_reference": comp.get("reference"),
                                 "carried_from": carried.isoformat() if carried else None,
+                                "obligation_id": f"{ent.ent_id}:{part}",
                                 "due_date": (carried or tzu.parse_date(comp.get("pay_date"))).isoformat()
                                 if (carried or comp.get("pay_date")) else None,
+                                "carried": carried is not None,
                                 "overdue": carried is not None,
                                 "already_paid_in_period": already if already and already != p.period_id else None})
                 if already and already != p.period_id:
@@ -879,7 +896,7 @@ class HolidayService:
                 elif comp.get("holiday_pay") is None and not comp.get("actions"):
                     blockers.append(f"{label} ({what}): no amount yet.")
             items.append({**ev, "payable": payable, "pays_here": pays_here, "worked_here": worked_here,
-                          "blockers": blockers})
+                          "blockers": blockers, "settled_elsewhere": settled_elsewhere})
         return items
 
     @staticmethod
@@ -928,12 +945,88 @@ class HolidayService:
             out.append(ent.substitute_date)
         return [d for d in out if d is not None]
 
-    def outstanding(self, *, caller_user_id, location_id, as_of=None, now=None):
-        """Every holiday obligation of this pay store still unresolved on `as_of`: an amount owed and
-        not yet in an approved timesheet, or a holiday still waiting for a decision. Nothing drops
-        off this list with time; it is resolved only by approval (paid) or a decision (not owed).
-        Each line has its original due date, how long it has been outstanding and where it is paid;
-        `overdue` means the pay run it belonged to was already approved or closed without it."""
+    # ── Obligation lifecycle (independent review, Jan 1 2027: P01-P04) ───────────────────────────
+    @staticmethod
+    def settlement(ent_id, part):
+        """The active confirmation that this obligation was actually paid, if any."""
+        return (HolidaySettlement.query.filter_by(ent_id=ent_id, part=part, reversed_at=None)
+                .order_by(HolidaySettlement.settle_id.desc()).first())
+
+    @staticmethod
+    def current_export(p, obligation_id):
+        """The export of closed period `p` made since its latest close that carries this obligation."""
+        if not p or p.status != "closed":
+            return None
+        for e in PayrollExport.query.filter_by(period_id=p.period_id).order_by(PayrollExport.version.desc()).all():
+            if p.closed_at and e.created_at < p.closed_at:
+                return None                                  # exported before the latest close: stale
+            if any(o.get("obligation_id") == obligation_id for o in (e.obligations or [])):
+                return e
+        return None
+
+    @staticmethod
+    def pay_run_deadline(loc, d):
+        """The end of the pay period containing `d` at this store, computed without creating rows.
+        ProShifts has no payday setting yet, so the period end stands in for the regular pay day:
+        an assumption to confirm with payroll (see the report)."""
+        from services.pay_period_service import PayPeriodService
+        return PayPeriodService().bounds_for(loc, d)[1]
+
+    def deadline_for(self, ent, comp, due):
+        """P04: when this payment is due at the latest. Final pay (s. 11(5)): the later of seven
+        days after employment ended and the regular pay day of the period it ended in."""
+        if comp and comp.get("termination"):
+            end = tzu.parse_date(comp["pay_date"])
+            return max(end + timedelta(days=7), self.pay_run_deadline(ent.pay_location_id, end))
+        return self.pay_run_deadline(ent.pay_location_id, due)
+
+    @staticmethod
+    def original_pay_date(ent, part, comp, current):
+        """P04: the first pay date ever recorded for this obligation; moving it later keeps this."""
+        if comp and comp.get("termination"):
+            return current
+        for h in ent.history or []:
+            if part == "holiday" and h.get("action") == "external":
+                return tzu.parse_date(h.get("pay_date")) or ent.holiday_date
+            if part == "substitute" and h.get("action") == "substitute" and (h.get("after") or {}).get("substitute_date"):
+                return tzu.parse_date(h["after"]["substitute_date"])
+        return current
+
+    def reconcile_inventory(self, location_id, as_of):
+        """P03: make sure every covered employee has a row for every Ontario holiday from the
+        store's records start (its holiday history start, else its earliest job start) to `as_of`,
+        so a holiday nobody ever opened still appears. Idempotent (one row per employee and holiday)."""
+        row = LaborPolicy.query.get(location_id)
+        starts = [e.start_date for e in Employment.query.filter_by(location_id=location_id).all() if e.start_date]
+        if row and row.holiday_history_start:
+            frm, basis = row.holiday_history_start, "the store's holiday records start"
+        elif starts:
+            frm, basis = min(starts), "the earliest job start at this store (no records start set)"
+        else:
+            frm, basis = as_of, "no jobs at this store"
+        missing, checked = [], 0
+        for hd, _ in H.holidays_between(frm, as_of):
+            comp_id, users = self.covered(location_id, hd)
+            for uid in users:
+                checked += 1
+                if self.ensure(comp_id, uid, hd) is None:
+                    missing.append({"user_id": uid, "holiday_date": hd.isoformat()})
+        return {"checked_from": frm.isoformat(), "checked_to": as_of.isoformat(), "basis": basis,
+                "employee_holidays_checked": checked, "complete": not missing, "missing": missing[:20]}
+
+    OWED_LIFECYCLES = ("owed", "approved", "closed_not_exported", "exported", "adjustment_needed")
+
+    def outstanding(self, *, caller_user_id, location_id, as_of=None, now=None, include=None):
+        """Every holiday obligation of this pay store not yet confirmed paid or decided not owed,
+        whatever its age (P01-P04). Each line has a stable obligation id (entitlement:part) and a
+        lifecycle:
+          needs_decision · unscheduled (substitute day not set) · planned · scheduled (due later) ·
+          owed (due, not in an approved timesheet) · approved · closed_not_exported · exported
+          (waiting for confirmation that it was paid) · adjustment_needed · settled (only with
+          include=settled).
+        Dates are kept apart: original_pay_date (first recorded), due_date (current target),
+        deadline (the pay run it belongs to, or final-pay timing), carried (moved past a settled
+        period). `overdue` is measured against the deadline, not against a close."""
         from services.pay_period_service import PayPeriodService
         assert_can_view(caller_user_id, location_id)
         if _role(_employment_at(caller_user_id, location_id)) not in APPROVER_ROLES:
@@ -944,57 +1037,157 @@ class HolidayService:
             if not as_of:
                 raise ValueError("as_of must be YYYY-MM-DD")
         as_of = as_of or tzu.local_today(tz)
+        if not self.is_ontario(location_id):
+            return {"as_of": as_of.isoformat(), "location_id": location_id, "outstanding": [], "total_owed": "0.00",
+                    "total_due_now": "0.00", "jurisdiction_supported": False,
+                    "inventory": {"complete": False, "basis": "Public holiday pay is calculated for Ontario stores only."}}
+        inventory = self.reconcile_inventory(location_id, as_of)
         pps = PayPeriodService()
-        p_now = pps.period_for(location_id, as_of)
+        p_start, p_end = pps.bounds_for(location_id, as_of)
         rows = []
         for ent in HolidayEntitlement.query.filter(HolidayEntitlement.pay_location_id == location_id,
                                                    HolidayEntitlement.holiday_date <= as_of).order_by(
                 HolidayEntitlement.holiday_date, HolidayEntitlement.user_id).all():
-            if not self._unpaid_dates(ent):
-                continue
-            ev = self.evaluate(ent, (location_id, p_now.start_date, p_now.end_date, ent.user_id), now)
-            base = {"ent_id": ent.ent_id, "user_id": ent.user_id, "name": ev["name"],
-                    "holiday_name": ent.holiday_name, "holiday_date": ent.holiday_date.isoformat(),
-                    "employment_ended": (self._employment_end(ent) or None) and self._employment_end(ent).isoformat()}
+            ev = self.evaluate(ent, (location_id, p_start, p_end, ent.user_id), now)
             if ev["status"] == "not_owed":
                 continue
+            end = self._employment_end(ent)
+            base = {"ent_id": ent.ent_id, "user_id": ent.user_id, "name": ev["name"],
+                    "holiday_name": ent.holiday_name, "holiday_date": ent.holiday_date.isoformat(),
+                    "employment_ended": end.isoformat() if end else None}
             undecided = ent.external_amount is None and (ev["decision_actions"] or ev["decision"]["status"] == "needs_review")
             if undecided and not ent.holiday_period_id:
-                rows.append({**base, "part": "decision", "status": "needs_decision", "amount": None,
-                             "due_date": ent.holiday_date.isoformat(),
-                             "days_outstanding": (as_of - ent.holiday_date).days,
-                             # Overdue once the holiday's own pay run was approved or closed without it.
-                             "overdue": self._settled_period(location_id, ent.holiday_date, ent.user_id) is not None,
+                dl = self.pay_run_deadline(location_id, ent.holiday_date)
+                rows.append({**base, "part": "decision", "obligation_id": f"{ent.ent_id}:decision",
+                             "lifecycle": "needs_decision", "status": "needs_decision", "amount": None,
+                             "due_date": ent.holiday_date.isoformat(), "original_pay_date": ent.holiday_date.isoformat(),
+                             "deadline": dl.isoformat(), "overdue": as_of > dl, "carried": False, "carried_from": None,
+                             "due_now": True, "days_outstanding": (as_of - ent.holiday_date).days,
                              "pays_in_period": None,
                              "actions": (ev["decision_actions"] or ev["decision"]["missing"] or [])[:3]})
                 continue
             for part, comp, col in (("holiday", ev["holiday_component"], "holiday_period_id"),
                                     ("substitute", ev["substitute_component"], "substitute_period_id")):
-                if not comp or getattr(ent, col) or comp.get("planned") or not comp.get("pay_date"):
+                if not comp:
                     continue
-                due = tzu.parse_date(comp["pay_date"])
-                if due > as_of:
+                oid = f"{ent.ent_id}:{part}"
+                row = {**base, "part": part, "obligation_id": oid, "status": comp.get("status"),
+                       "amount": comp.get("holiday_pay"), "carried": False, "carried_from": None,
+                       "pays_in_period": None, "settlement": None, "export_version": None,
+                       "actions": (comp.get("actions") or [])[:3]}
+                if part == "substitute" and comp.get("planned"):
+                    row.update(lifecycle="planned", due_date=None, original_pay_date=None, deadline=comp.get("deadline"),
+                               overdue=False, due_now=False, days_outstanding=None)
+                elif not comp.get("pay_date"):
+                    dl = tzu.parse_date(comp.get("deadline"))
+                    row.update(lifecycle="unscheduled", due_date=None, original_pay_date=None,
+                               deadline=dl.isoformat() if dl else None, overdue=bool(dl and as_of > dl),
+                               due_now=bool(dl and as_of > dl), days_outstanding=(as_of - ent.holiday_date).days,
+                               actions=(comp.get("actions") or comp.get("flags") or [])[:3])
+                else:
+                    due = tzu.parse_date(comp["pay_date"])
+                    dl = self.deadline_for(ent, comp, due)
+                    eff, carried = self.effective_pay_date(ent, part, due)
+                    start, stop = pps.bounds_for(location_id, eff)
+                    frozen_pid = getattr(ent, col)
+                    st = self.settlement(ent.ent_id, part)
+                    exp = None
+                    if st:
+                        approved_amt = ((ent.frozen or {}).get(part) or {}).get("holiday_pay")
+                        life = ("adjustment_needed" if frozen_pid and approved_amt is not None and st.amount is not None
+                                and Decimal(str(approved_amt)) != st.amount else "settled")
+                        row["settlement"] = {"reference": st.reference, "note": st.note,
+                                             "settled_on": st.settled_on.isoformat(), "export_version":
+                                             PayrollExport.query.get(st.export_id).version, "amount": _money(st.amount)}
+                    elif frozen_pid:
+                        fp = PayPeriod.query.get(frozen_pid)
+                        exp = self.current_export(fp, oid)
+                        life = "approved" if fp.status == "open" else ("exported" if exp else "closed_not_exported")
+                    elif due > as_of:
+                        life = "scheduled"
+                    else:
+                        life = "owed"
+                    if exp:
+                        late = exp.created_at.date() > dl
+                    else:
+                        late = as_of > dl and life not in ("settled", "scheduled")
+                    row.update(lifecycle=life, due_date=due.isoformat(),
+                               original_pay_date=self.original_pay_date(ent, part, comp, due).isoformat(),
+                               deadline=dl.isoformat(), overdue=late, carried=carried is not None,
+                               carried_from=carried.isoformat() if carried else None,
+                               due_now=due <= as_of and life in self.OWED_LIFECYCLES,
+                               days_outstanding=(as_of - due).days,
+                               export_version=exp.version if exp else None,
+                               pays_in_period={"start_date": start.isoformat(), "end_date": stop.isoformat()})
+                if row["lifecycle"] == "settled" and include != "settled":
                     continue
-                eff, carried = self.effective_pay_date(ent, part, due)
-                start, end = pps.bounds_for(location_id, eff)
-                rows.append({**base, "part": part, "status": comp.get("status"), "amount": comp.get("holiday_pay"),
-                             "due_date": due.isoformat(), "days_outstanding": (as_of - due).days,
-                             "overdue": carried is not None,            # its own pay run went without it
-                             "carried_from": carried.isoformat() if carried else None,
-                             "pays_in_period": {"start_date": start.isoformat(), "end_date": end.isoformat()},
-                             "actions": (comp.get("actions") or [])[:3]})
-        return {"as_of": as_of.isoformat(), "location_id": location_id, "outstanding": rows,
-                "total_owed": str(sum((Decimal(r["amount"]) for r in rows if r["amount"] is not None), Decimal("0.00")))}
+                rows.append(row)
 
-    def _owner_if_settled(self, caller_user_id, ent, d):
-        """A change aimed at a closed pay period is a late adjustment: owners and GMs only (R11)."""
-        if d is None:
+        def total(pred):
+            return str(sum((Decimal(r["amount"]) for r in rows if r["amount"] is not None and pred(r)), Decimal("0.00")))
+        return {"as_of": as_of.isoformat(), "location_id": location_id, "outstanding": rows,
+                "total_owed": total(lambda r: r["lifecycle"] in self.OWED_LIFECYCLES),
+                "total_due_now": total(lambda r: r["lifecycle"] in self.OWED_LIFECYCLES and r["due_now"]),
+                "inventory": inventory}
+
+    def settle(self, *, caller_user_id, ent_id, data):
+        """P01: confirm that an exported holiday payment was actually paid: the provider's payment
+        reference, or a note documenting an external settlement. Owners and GMs only."""
+        ent = self._get(ent_id, lock=True)
+        if _role(_employment_at(caller_user_id, ent.pay_location_id)) not in OWNER_ROLES:
+            raise PermissionError("Only an owner or general manager can confirm that a holiday payment was paid")
+        part = data.get("part")
+        if part not in ("holiday", "substitute"):
+            raise ValueError("part must be holiday or substitute")
+        pid = ent.holiday_period_id if part == "holiday" else ent.substitute_period_id
+        if not pid:
+            raise ValueError("This payment isn't in an approved timesheet yet: approve, close and export it first.")
+        oid = f"{ent.ent_id}:{part}"
+        p = PayPeriod.query.get(pid)
+        exp = self.current_export(p, oid)
+        if not exp:
+            raise ValueError("Close and export the pay period first: a settlement confirms a payment in an export.")
+        ref = (data.get("reference") or "").strip()[:500] or None
+        note = (data.get("note") or "").strip()[:2000] or None
+        if not ref and not note:
+            raise ValueError("Give the provider's payment reference, or a note documenting how it was paid.")
+        settled_on = tzu.parse_date(data.get("settled_on") or "")
+        if not settled_on:
+            raise ValueError("settled_on must be YYYY-MM-DD")
+        if settled_on > tzu.local_today(store_tz(ent.pay_location_id)):
+            raise ValueError("A payment can't be confirmed as made in the future.")
+        if self.settlement(ent.ent_id, part):
+            raise ValueError("This payment is already confirmed as paid.")
+        amount = ((ent.frozen or {}).get(part) or {}).get("holiday_pay")
+        st = HolidaySettlement(ent_id=ent.ent_id, part=part, export_id=exp.export_id, period_id=p.period_id,
+                               amount=Decimal(str(amount)) if amount is not None else None, reference=ref, note=note,
+                               settled_on=settled_on, recorded_by=caller_user_id, recorded_at=datetime.utcnow())
+        db.session.add(st)
+        ent.history = (ent.history or []) + [{"action": "settled", "part": part, "export_version": exp.version,
+                                              "period_id": p.period_id, "amount": amount, "reference": ref,
+                                              "note": note, "settled_on": settled_on.isoformat(), "by": caller_user_id,
+                                              "at": st.recorded_at.isoformat()}]
+        db.session.commit()
+        return self.evaluate(ent)
+
+    def _authorize_dated_change(self, caller_user_id, ent, old_dates, new_dates, reason):
+        """P05: a change that touches a closed pay period, on the old side (clearing or moving a
+        payment away) or the new side, is a late adjustment: owners and GMs only. Changing or
+        clearing one already recorded for a closed period also needs a reason."""
+        def closed(d):
+            return d and PayPeriod.query.filter(PayPeriod.location_id == ent.pay_location_id, PayPeriod.start_date <= d,
+                                                PayPeriod.end_date >= d, PayPeriod.status == "closed").first()
+        old_closed = [p for p in (closed(d) for d in old_dates) if p]
+        hits = old_closed + [p for p in (closed(d) for d in new_dates) if p]
+        if not hits:
             return
-        p = PayPeriod.query.filter(PayPeriod.location_id == ent.pay_location_id, PayPeriod.start_date <= d,
-                                   PayPeriod.end_date >= d, PayPeriod.status == "closed").first()
-        if p and _role(_employment_at(caller_user_id, ent.pay_location_id)) not in OWNER_ROLES:
-            raise PermissionError(f"{d} is in a closed pay period ({p.start_date}–{p.end_date}). Only an owner or general "
-                                  "manager can record a late adjustment; it is paid in the next open period.")
+        if _role(_employment_at(caller_user_id, ent.pay_location_id)) not in OWNER_ROLES:
+            p = hits[0]
+            raise PermissionError(f"This touches a closed pay period ({p.start_date}–{p.end_date}). Only an owner or "
+                                  "general manager can record, change or clear a late adjustment.")
+        if old_closed and len((reason or "").strip()) < 5:
+            raise ValueError("Give a reason for changing a payment recorded for a closed pay period (it's kept in the "
+                             "history).")
 
     def blocking(self, items):
         """Messages that stop approval of this timesheet (per period: see period_items)."""
@@ -1219,7 +1412,7 @@ class HolidayService:
                 parsed[k] = v
         new_date = parsed.get("substitute_date", old_date)
         if new_date != old_date:
-            self._owner_if_settled(caller_user_id, ent, new_date)
+            self._authorize_dated_change(caller_user_id, ent, [old_date], [new_date], data.get("reason"))
         if new_date is not None and new_date == ent.holiday_date:
             raise ValueError("The substitute day can't be the holiday itself.")
         given = parsed.get("statement_given_on", old_given)
@@ -1251,7 +1444,8 @@ class HolidayService:
         after = {"substitute_date": _d(ent.substitute_date), "statement_given_on": _d(ent.statement_given_on),
                  "extension_agreement_date": _d(ent.extension_agreement_date),
                  "extension_agreement_ref": data.get("extension_agreement_ref")}
-        hist.append({"action": "substitute", "by": caller_user_id, "at": now_iso, "before": before, "after": after})
+        hist.append({"action": "substitute", "by": caller_user_id, "at": now_iso, "before": before, "after": after,
+                     "reason": (data.get("reason") or "").strip()[:500] or None})
         ent.history = hist
         db.session.commit()
         return self.evaluate(ent)
@@ -1263,12 +1457,18 @@ class HolidayService:
         ent = self._get(ent_id, lock=True)
         assert_can_change(caller_user_id, ent.pay_location_id)
         self._assert_decision_unlocked(ent)
+        old_dates = [ent.external_pay_date or ent.holiday_date] if ent.external_amount is not None else []
+        prior = ({"amount": _money(ent.external_amount), "reference": ent.external_reference,
+                  "pay_date": _d(ent.external_pay_date or ent.holiday_date)} if ent.external_amount is not None else None)
+        reason = (data.get("reason") or "").strip()[:500] or None
         if data.get("amount") in (None, ""):
+            self._authorize_dated_change(caller_user_id, ent, old_dates, [], reason)
             before = _money(ent.external_amount)
             ent.external_amount = ent.external_reference = ent.external_by = ent.external_at = None
             ent.external_pay_date = ent.external_hours_treatment = None
             ent.history = (ent.history or []) + [{"action": "external_cleared", "by": caller_user_id,
-                                                  "at": datetime.utcnow().isoformat(), "before": before}]
+                                                  "at": datetime.utcnow().isoformat(), "before": before,
+                                                  "prior": prior, "reason": reason}]
             db.session.commit()
             return self.evaluate(ent)
         try:
@@ -1287,7 +1487,7 @@ class HolidayService:
                 raise ValueError("pay_date must be YYYY-MM-DD")
             if pay_date < ent.holiday_date or pay_date > H.add_months(ent.holiday_date, 12):
                 raise ValueError("pay_date must be on or after the holiday, within 12 months.")
-        self._owner_if_settled(caller_user_id, ent, pay_date or ent.holiday_date)
+        self._authorize_dated_change(caller_user_id, ent, old_dates, [pay_date or ent.holiday_date], reason)
         treat = data.get("hours_treatment")
         if treat not in (None, "") + HOURS_TREATMENTS:
             raise ValueError("hours_treatment must be premium or regular")
@@ -1296,7 +1496,7 @@ class HolidayService:
         ent.external_by, ent.external_at = caller_user_id, datetime.utcnow()
         ent.history = (ent.history or []) + [{"action": "external", "by": caller_user_id, "at": ent.external_at.isoformat(),
                                               "amount": str(amt), "reference": ref[:500], "pay_date": _d(pay_date),
-                                              "hours_treatment": treat or None}]
+                                              "hours_treatment": treat or None, "before": prior, "reason": reason}]
         db.session.commit()
         return self.evaluate(ent)
 

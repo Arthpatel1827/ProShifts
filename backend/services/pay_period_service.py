@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 from datetime import date, datetime, timedelta
@@ -22,8 +23,8 @@ from decimal import Decimal
 from sqlalchemy.exc import IntegrityError
 
 from extensions import db
-from models import (AttendanceException, Employment, LaborPolicy, Location, PayPeriod, Shift, ShiftAssignment, TimeEntry,
-                    TimeEntryAudit, TimesheetApproval)
+from models import (AttendanceException, Employment, LaborPolicy, Location, PayPeriod, PayrollExport, Shift,
+                    ShiftAssignment, TimeEntry, TimeEntryAudit, TimesheetApproval)
 from rules.engine import work_spans, work_week_start
 from services.compliance_service import ComplianceService, _employment_at, _role
 from utils import timezones as tzu
@@ -537,6 +538,7 @@ class PayPeriodService:
         fields = (("regular_pay", "regular pay", "$"), ("overtime_pay", "overtime pay", "$"),
                   ("premium_pay", "premium pay", "$"), ("holiday_pay", "holiday pay", "$"),
                   ("total_pay", "total pay", "$"), ("worked_hours", "worked hours", ""),
+                  ("regular_hours", "regular hours", ""), ("payable_hours", "payable hours", ""),
                   ("overtime_hours", "overtime hours", ""), ("premium_hours", "premium hours", ""))
         changed, blocked = [], []
         for s in sheets:
@@ -549,6 +551,10 @@ class PayPeriodService:
                     continue                                    # approved before the field existed
                 if Decimal(str(before)) != Decimal(str(now_)):
                     changed.append(f"{s['name']} ({label} approved {unit}{before}, now {unit}{now_})")
+            # Review P09: equal totals can hide a swapped component; compare each holiday payment.
+            if "holidays" in (a.snapshot or {}) and _holiday_parts(a.snapshot) != _holiday_parts(s):
+                changed.append(f"{s['name']} (holiday payments approved {_holiday_parts(a.snapshot) or 'none'}, "
+                               f"now {_holiday_parts(s) or 'none'})")
             issues = [b for b in s.get("approval_blockers", []) if b != "Already approved"]
             if s["missing_punches"] or issues:
                 blocked.append(f"{s['name']}: {(issues or ['a punch has no clock-out'])[0]}")
@@ -590,17 +596,69 @@ class PayPeriodService:
             raise ValueError("Close the pay period before exporting (the export uses approved timesheets)")
         from models import Location
         store = Location.query.get(p.location_id).loc_name
-        buf = io.StringIO()
-        w = csv.writer(buf)
-        w.writerow(self.COLUMNS)
+        rows, obligations = [], []
         for a in TimesheetApproval.query.filter_by(period_id=period_id).order_by(TimesheetApproval.user_id).all():
             s = a.snapshot
-            row = {**s, "employee_id": s["user_id"], "store": store, "period_start": p.start_date.isoformat(),
-                   "period_end": p.end_date.isoformat(), "approved_by": a.approved_by,
-                   "approved_at": a.approved_at.isoformat(), "rulesets": "; ".join(s.get("rulesets", [])),
-                   "holiday_detail": _holiday_detail(s)}
-            w.writerow([_csv_safe(row.get(c, "")) for c in self.COLUMNS])
-        return buf.getvalue(), f"payroll_{store.replace(' ', '_')}_{p.start_date}_{p.end_date}.csv"
+            rows.append({**s, "employee_id": s["user_id"], "store": store, "period_start": p.start_date.isoformat(),
+                         "period_end": p.end_date.isoformat(), "approved_by": a.approved_by,
+                         "approved_at": a.approved_at.isoformat(), "rulesets": "; ".join(s.get("rulesets", [])),
+                         "holiday_detail": _holiday_detail(s)})
+            obligations += [{"obligation_id": oid, "user_id": s["user_id"], "amount": amt}
+                            for oid, amt in _holiday_parts(s)]
+        body = json.dumps([[str(r.get(c, "")) for c in self.COLUMNS] for r in rows])
+        body_sha = hashlib.sha256(body.encode()).hexdigest()
+        # Review P01: each export is kept as issued. The same content returns the same file; a
+        # different one (after a reopen) is the next version, replaces the earlier one and says
+        # how each employee's total changed, so it is imported as a replacement, not a second pay.
+        db.session.refresh(p)
+        p = self._period(period_id, lock=True)
+        latest = (PayrollExport.query.filter_by(period_id=period_id).order_by(PayrollExport.version.desc()).first())
+        if latest and latest.body_sha256 == body_sha:
+            db.session.commit()
+            return latest.content, latest.filename
+        prev = {}
+        if latest:
+            prev = {r["employee_id"]: r for r in csv.DictReader(io.StringIO(latest.content))}
+        version = (latest.version + 1) if latest else 1
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(self.COLUMNS + self.VERSION_COLUMNS)
+        for r in rows:
+            old = prev.get(str(r["employee_id"]))
+            change = ""
+            if latest:
+                before = Decimal(old["total_pay"]) if old and old.get("total_pay") not in (None, "") else Decimal("0")
+                now_ = Decimal(str(r.get("total_pay"))) if r.get("total_pay") not in (None, "") else Decimal("0")
+                change = str((now_ - before).quantize(Decimal("0.01")))
+            w.writerow([_csv_safe(r.get(c, "")) for c in self.COLUMNS] +
+                       [version, latest.version if latest else "", change])
+        for emp_id, old in prev.items():           # in the earlier file, not in this one: reversed
+            if not any(str(r["employee_id"]) == emp_id for r in rows):
+                w.writerow([_csv_safe(old.get(c, "")) if c in ("employee_id", "emp_id", "name", "email", "store",
+                                                              "period_start", "period_end") else ""
+                            for c in self.COLUMNS] +
+                           [version, latest.version, str(-Decimal(old.get("total_pay") or "0"))])
+        content = buf.getvalue()
+        name = f"payroll_{store.replace(' ', '_')}_{p.start_date}_{p.end_date}_v{version}.csv"
+        db.session.add(PayrollExport(period_id=period_id, version=version, replaces_id=latest.export_id if latest else None,
+                                     filename=name, body_sha256=body_sha,
+                                     sha256=hashlib.sha256(content.encode()).hexdigest(), content=content,
+                                     obligations=obligations, created_by=caller_user_id, created_at=datetime.utcnow()))
+        db.session.commit()
+        return content, name
+
+    VERSION_COLUMNS = ["export_version", "replaces_version", "change_vs_previous_export"]
+
+    def exports(self, *, caller_user_id, period_id):
+        """Every export of this period, newest first, with checksums (review P01/M06)."""
+        p = self._period(period_id)
+        _can(caller_user_id, p.location_id, APPROVER_ROLES, "Manager or above at this store required")
+        return {"period_id": period_id, "exports": [
+            {"version": e.version, "filename": e.filename, "sha256": e.sha256, "created_by": e.created_by,
+             "created_at": e.created_at.isoformat(), "replaces_version":
+             PayrollExport.query.get(e.replaces_id).version if e.replaces_id else None,
+             "holiday_obligations": e.obligations}
+            for e in PayrollExport.query.filter_by(period_id=period_id).order_by(PayrollExport.version.desc()).all()]}
 
     # ── Guards and reminders ─────────────────────────────────────────────────────
     @staticmethod
@@ -692,6 +750,18 @@ class PayPeriodService:
         if not p:
             raise LookupError("Pay period not found")
         return p
+
+
+def _holiday_parts(snapshot):
+    """The holiday payments in a timesheet (approved snapshot or rebuilt), by obligation id."""
+    out = []
+    for it in snapshot.get("holidays") or []:
+        for pay in it.get("payable") or []:
+            if pay.get("already_paid_in_period"):
+                continue
+            oid = pay.get("obligation_id") or f"{it.get('ent_id')}:{pay.get('part')}"
+            out.append((oid, pay.get("holiday_pay")))
+    return sorted(out)
 
 
 def _for_employee(sheet):

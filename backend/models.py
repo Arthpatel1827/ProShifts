@@ -527,7 +527,55 @@ class HolidayEntitlement(db.Model):
     frozen     = db.Column(db.JSON, nullable=True)
     created_at = db.Column(DateTime, nullable=False, default=datetime.utcnow)
 
-    __table_args__ = (UniqueConstraint("comp_id", "user_id", "holiday_date", name="uq_holiday_entitlement"),)
+    __table_args__ = (UniqueConstraint("comp_id", "user_id", "holiday_date", name="uq_holiday_entitlement"),
+                      db.Index("ix_holiday_entitlement_pay_store_date", "pay_location_id", "holiday_date"))
+
+
+class PayrollExport(db.Model):
+    """Review Jan 1 (P01): every payroll CSV produced for a closed pay period, kept as issued.
+    A repeat export with identical content returns the stored file; a different one (after a
+    reopen) is the next version and names the version it replaces. `obligations` lists each
+    holiday payment in the file by its stable obligation id (entitlement:part) and amount."""
+    __tablename__ = "payroll_export"
+
+    export_id   = db.Column(BigInteger, primary_key=True)
+    period_id   = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="RESTRICT"), nullable=False, index=True)
+    version     = db.Column(db.Integer, nullable=False)
+    replaces_id = db.Column(BigInteger, db.ForeignKey("payroll_export.export_id", ondelete="RESTRICT"), nullable=True)
+    filename    = db.Column(Text, nullable=False)
+    body_sha256 = db.Column(Text, nullable=False)       # content without the version columns
+    sha256      = db.Column(Text, nullable=False)       # the file exactly as issued
+    content     = db.Column(Text, nullable=False)
+    obligations = db.Column(db.JSON, nullable=False, default=list)
+    created_by  = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    created_at  = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("period_id", "version", name="uq_payroll_export_version"),)
+
+
+class HolidaySettlement(db.Model):
+    """Review Jan 1 (P01): confirmation that a holiday payment in an export was actually paid,
+    with the provider's reference or a documented external settlement. Never deleted: a reversal
+    is recorded on the row. One active settlement per obligation (entitlement, part)."""
+    __tablename__ = "holiday_settlement"
+
+    settle_id      = db.Column(BigInteger, primary_key=True)
+    ent_id         = db.Column(BigInteger, db.ForeignKey("holiday_entitlement.ent_id", ondelete="RESTRICT"), nullable=False, index=True)
+    part           = db.Column(Text, nullable=False)
+    export_id      = db.Column(BigInteger, db.ForeignKey("payroll_export.export_id", ondelete="RESTRICT"), nullable=False)
+    period_id      = db.Column(BigInteger, db.ForeignKey("pay_period.period_id", ondelete="RESTRICT"), nullable=False)
+    amount         = db.Column(db.Numeric(10, 2), nullable=True)
+    reference      = db.Column(Text, nullable=True)
+    note           = db.Column(Text, nullable=True)
+    settled_on     = db.Column(Date, nullable=False)
+    recorded_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    recorded_at    = db.Column(DateTime, nullable=False, default=datetime.utcnow)
+    reversed_at    = db.Column(DateTime, nullable=True)
+    reversed_by    = db.Column(BigInteger, db.ForeignKey("app_user.user_id", ondelete="SET NULL"), nullable=True)
+    reversed_reason = db.Column(Text, nullable=True)
+
+    __table_args__ = (CheckConstraint("part IN ('holiday','substitute')", name="ck_holiday_settlement_part"),
+                      CheckConstraint("reference IS NOT NULL OR note IS NOT NULL", name="ck_holiday_settlement_evidence"))
 
 
 class PayrollStoreAssignment(db.Model):

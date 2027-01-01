@@ -190,6 +190,12 @@ def export_pay_period(period_id):
                     headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
 
+@router.get("/pay-periods/<int:period_id>/exports")
+@jwt_required()
+def pay_period_exports(period_id):
+    return _run(lambda: periods.exports(caller_user_id=_me(), period_id=period_id))
+
+
 # ── Manager dashboard (milestone 5) ─────────────────────────────────────────────
 from services.compliance_dashboard_service import ComplianceDashboardService  # noqa: E402
 
@@ -219,7 +225,13 @@ def list_holidays():
 @jwt_required()
 def outstanding_holidays():
     return _run(lambda: holidays.outstanding(caller_user_id=_me(), location_id=_location(),
-                                             as_of=request.args.get("as_of")))
+                                             as_of=request.args.get("as_of"), include=request.args.get("include")))
+
+
+@router.post("/holidays/<int:ent_id>/settlement")
+@jwt_required()
+def holiday_settlement(ent_id):
+    return _run(lambda: holidays.settle(caller_user_id=_me(), ent_id=ent_id, data=request.get_json(silent=True) or {}))
 
 
 @router.get("/holidays/<int:ent_id>")
