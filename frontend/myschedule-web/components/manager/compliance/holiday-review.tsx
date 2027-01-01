@@ -63,8 +63,13 @@ export function OutstandingHolidaysCard({ locationId, onOpen, refreshKey }: { lo
     }
     const rows = q.data?.outstanding ?? [];
     const inv = q.data?.inventory;
-    const checked = inv?.checked_from ? `Checked ${inv.checked_from} to ${inv.checked_to} (${inv.basis}).` : inv?.basis ?? "";
     const open = rows.filter((r) => r.lifecycle !== "settled");
+    // The inventory check adds missing records from checked_from on; records already saved for older
+    // holidays are still listed, so say so rather than imply nothing before checked_from was looked at.
+    const older = inv?.checked_from ? open.some((r) => r.holiday_date < inv.checked_from!) : false;
+    const checked = inv?.checked_from
+        ? `Missing records checked ${inv.checked_from} to ${inv.checked_to} (${inv.basis})${older ? "; earlier open records are listed too" : ""}.`
+        : inv?.basis ?? "";
     const shown = all ? rows : [...rows].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, 6);
     const overdue = open.filter((r) => r.overdue).length;
     return (
