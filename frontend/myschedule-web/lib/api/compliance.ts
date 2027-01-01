@@ -214,18 +214,36 @@ export async function listHolidays(locationId: number, start?: string, end?: str
         `/compliance/holidays${qs({ location_id: locationId, start, end })}`);
 }
 
-/** Holiday obligations still unresolved at this pay store: owed and unpaid, or awaiting a decision.
- *  Nothing ages off this list; it clears only when paid in an approved timesheet or decided. */
+/** Every holiday obligation of this pay store not yet confirmed paid or decided not owed (review
+ *  Jan 1, P01-P04). Each line has a stable obligation id and a lifecycle; dates are kept apart:
+ *  the first recorded pay date, the current target, the deadline and whether it was carried. */
+export type ObligationLifecycle =
+    | "needs_decision" | "unscheduled" | "planned" | "scheduled" | "owed" | "approved"
+    | "closed_not_exported" | "exported" | "adjustment_needed" | "settled";
 export type OutstandingHoliday = {
     ent_id: number; user_id: number; name: string; holiday_name: string; holiday_date: string;
-    employment_ended: string | null; part: "holiday" | "substitute" | "decision";
-    status: string; amount: string | null; due_date: string; days_outstanding: number; overdue: boolean;
-    carried_from?: string | null; pays_in_period: { start_date: string; end_date: string } | null; actions: string[];
+    employment_ended: string | null; part: "holiday" | "substitute" | "decision"; obligation_id: string;
+    lifecycle: ObligationLifecycle; status: string; amount: string | null;
+    due_date: string | null; original_pay_date: string | null; deadline: string | null;
+    days_outstanding: number | null; overdue: boolean; due_now: boolean; carried: boolean;
+    carried_from?: string | null; export_version?: number | null;
+    settlement?: { reference: string | null; note: string | null; settled_on: string; export_version: number; amount: string | null } | null;
+    pays_in_period: { start_date: string; end_date: string } | null; actions: string[];
+};
+export type OutstandingInventory = {
+    checked_from?: string; checked_to?: string; basis: string; employee_holidays_checked?: number;
+    complete: boolean; missing?: { user_id: number; holiday_date: string }[];
 };
 
-export async function listOutstandingHolidays(locationId: number) {
-    return api.get<{ as_of: string; outstanding: OutstandingHoliday[]; total_owed: string }>(
-        `/compliance/holidays/outstanding${qs({ location_id: locationId })}`);
+export async function listOutstandingHolidays(locationId: number, includeSettled = false) {
+    return api.get<{ as_of: string; outstanding: OutstandingHoliday[]; total_owed: string; total_due_now: string;
+                     inventory: OutstandingInventory }>(
+        `/compliance/holidays/outstanding${qs({ location_id: locationId, include: includeSettled ? "settled" : undefined })}`);
+}
+
+/** Confirm an exported holiday payment was actually paid (owners and GMs). */
+export async function settleHoliday(entId: number, body: { part: "holiday" | "substitute"; reference?: string; note?: string; settled_on: string }) {
+    return api.post<HolidayEntitlement>(`/compliance/holidays/${entId}/settlement`, body);
 }
 
 export async function getHoliday(entId: number) {

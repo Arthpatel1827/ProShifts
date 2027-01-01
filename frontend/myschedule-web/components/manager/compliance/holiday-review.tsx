@@ -9,8 +9,9 @@ import { Badge, Card, CardHeader } from "@/components/ui/primitives";
 import { useToast } from "@/components/ui/toast";
 import {
     addEarningsRecord, getHoliday, HOLIDAY_STATUS, holidayStatementUrl, listEarningsRecords, listHolidays, listOutstandingHolidays,
-    listPayrollStores, saveHolidayDecision, saveHolidayExternal, saveHolidaySubstitute, setPayrollStore, voidEarningsRecord,
-    type HolidayEntitlement, type HolidayFacts, type HolidayItem, type Lookback, type Timesheet,
+    listPayrollStores, saveHolidayDecision, saveHolidayExternal, saveHolidaySubstitute, setPayrollStore, settleHoliday,
+    voidEarningsRecord, type HolidayEntitlement, type HolidayFacts, type HolidayItem, type Lookback, type ObligationLifecycle,
+    type OutstandingHoliday, type Timesheet,
 } from "@/lib/api/compliance";
 import { useQuery } from "@/lib/hooks/use-query";
 
@@ -26,47 +27,124 @@ export function HolidayStatusBadge({ status }: { status: HolidayEntitlement["sta
     return <Badge tone={s.tone}>{s.label}</Badge>;
 }
 
-/** Every holiday obligation still unresolved at this store, however old (review, Dec 31). */
+const LIFECYCLE: Record<ObligationLifecycle, { label: string; tone: "neutral" | "warning" | "success" | "info" | "danger" }> = {
+    needs_decision: { label: "Needs a decision", tone: "warning" },
+    unscheduled: { label: "Substitute day not set", tone: "warning" },
+    planned: { label: "Planned", tone: "neutral" },
+    scheduled: { label: "Scheduled", tone: "neutral" },
+    owed: { label: "Owed", tone: "warning" },
+    approved: { label: "Approved, period open", tone: "info" },
+    closed_not_exported: { label: "Closed, not exported", tone: "warning" },
+    exported: { label: "Exported, awaiting payment confirmation", tone: "info" },
+    adjustment_needed: { label: "Changed after payment", tone: "danger" },
+    settled: { label: "Paid (confirmed)", tone: "success" },
+};
+
+/** Every holiday obligation at this store not yet confirmed paid or decided, however old (review
+ *  Jan 1, P01-P04). It never disappears silently: loading, a failed request and a genuinely empty
+ *  result each look different, and the empty state says which holidays were checked. */
 export function OutstandingHolidaysCard({ locationId, onOpen, refreshKey }: { locationId: number; onOpen: (id: number) => void; refreshKey?: number }) {
-    const q = useQuery(["holidays-outstanding", locationId, refreshKey ?? 0], () => listOutstandingHolidays(locationId));
+    const [withSettled, setWithSettled] = useState(false);
+    const [bump, setBump] = useState(0);
+    const q = useQuery(["holidays-outstanding", locationId, refreshKey ?? 0, withSettled, bump],
+                       () => listOutstandingHolidays(locationId, withSettled));
     const [all, setAll] = useState(false);
+    const [settling, setSettling] = useState<OutstandingHoliday | null>(null);
+    const title = "Outstanding public holiday obligations";
+    if (q.loading) return <Card><CardHeader title={title} description="Checking every holiday since the store's records start…" /></Card>;
+    if (q.error && !q.data) {
+        return (
+            <Card>
+                <CardHeader title={title} description="Couldn't load outstanding obligations. Nothing is known to be paid or clear until this loads." />
+                <div className="px-4 pb-4"><FormError message={q.error.message} />
+                    <Button size="sm" variant="outline" className="mt-2" onClick={() => q.refetch()}>Try again</Button></div>
+            </Card>
+        );
+    }
     const rows = q.data?.outstanding ?? [];
-    if (!rows.length) return null;
-    const shown = all ? rows : [...rows].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, 5);
-    const overdue = rows.filter((r) => r.overdue).length;
+    const inv = q.data?.inventory;
+    const checked = inv?.checked_from ? `Checked ${inv.checked_from} to ${inv.checked_to} (${inv.basis}).` : inv?.basis ?? "";
+    const open = rows.filter((r) => r.lifecycle !== "settled");
+    const shown = all ? rows : [...rows].sort((a, b) => Number(b.overdue) - Number(a.overdue)).slice(0, 6);
+    const overdue = open.filter((r) => r.overdue).length;
     return (
         <Card>
-            <CardHeader title="Outstanding public holiday obligations"
-                        description={`${rows.length} unresolved${overdue ? ` · ${overdue} overdue` : ""} · ${money(q.data?.total_owed)} owed. These stay listed until paid in an approved timesheet or decided.`} />
-            <div className="overflow-x-auto">
-                <table className="w-full min-w-[720px] text-sm">
-                    <thead className="bg-muted/50 text-left text-xs text-muted-foreground">
-                        <tr><th className="px-4 py-2">Employee</th><th className="px-4 py-2">Holiday</th><th className="px-4 py-2">What</th>
-                            <th className="px-4 py-2">Due</th><th className="px-4 py-2 text-right">Amount</th><th className="px-4 py-2">Paid in</th><th className="px-4 py-2" /></tr>
-                    </thead>
-                    <tbody className="divide-y divide-border">
-                        {shown.map((r) => (
-                            <tr key={`${r.ent_id}-${r.part}`}>
-                                <td className="px-4 py-2">{r.name}{r.employment_ended && <div className="text-xs text-muted-foreground">employment ended {r.employment_ended}</div>}</td>
-                                <td className="px-4 py-2">{r.holiday_name}<div className="text-xs text-muted-foreground">{r.holiday_date}</div></td>
-                                <td className="px-4 py-2 text-xs">{r.part === "decision" ? "Needs a decision" : r.part === "substitute" ? "Substitute-day pay" : "Holiday pay"}</td>
-                                <td className="px-4 py-2 text-xs tabular-nums">{r.due_date}
-                                    {r.overdue ? <div className="font-medium text-warning">overdue · {r.days_outstanding} days</div>
-                                        : <div className="text-muted-foreground">{r.days_outstanding} days</div>}</td>
-                                <td className="px-4 py-2 text-right tabular-nums">{money(r.amount)}</td>
-                                <td className="px-4 py-2 text-xs tabular-nums">{r.pays_in_period ? `${r.pays_in_period.start_date} – ${r.pays_in_period.end_date}` : "—"}</td>
-                                <td className="px-4 py-2 text-right"><Button size="sm" variant="outline" onClick={() => onOpen(r.ent_id)}>Review</Button></td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
-            </div>
-            {rows.length > 5 && (
-                <div className="border-t border-border px-4 py-2">
-                    <Button size="sm" variant="ghost" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</Button>
+            <CardHeader title={title}
+                        description={open.length
+                            ? `${open.length} open${overdue ? ` · ${overdue} overdue` : ""} · ${money(q.data?.total_owed)} not yet confirmed paid (${money(q.data?.total_due_now)} due now). ${checked}`
+                            : `None open. ${checked}`} />
+            {inv && !inv.complete && (
+                <div className="mx-4 mb-2 rounded-md bg-warning/10 px-3 py-2 text-xs text-warning">
+                    The inventory is incomplete: {inv.missing?.length ?? 0} employee-holiday(s) have no pay store. Set their primary payroll store.
                 </div>
             )}
+            {rows.length > 0 && (
+                <div className="overflow-x-auto">
+                    <table className="w-full min-w-[860px] text-sm">
+                        <thead className="bg-muted/50 text-left text-xs text-muted-foreground">
+                            <tr><th className="px-4 py-2">Employee</th><th className="px-4 py-2">Holiday</th><th className="px-4 py-2">Stage</th>
+                                <th className="px-4 py-2">Due · deadline</th><th className="px-4 py-2 text-right">Amount</th><th className="px-4 py-2">Paid in</th><th className="px-4 py-2" /></tr>
+                        </thead>
+                        <tbody className="divide-y divide-border">
+                            {shown.map((r) => (
+                                <tr key={r.obligation_id}>
+                                    <td className="px-4 py-2">{r.name}{r.employment_ended && <div className="text-xs text-muted-foreground">employment ended {r.employment_ended}</div>}</td>
+                                    <td className="px-4 py-2">{r.holiday_name}<div className="text-xs text-muted-foreground">{r.holiday_date} · {r.part === "decision" ? "decision" : r.part === "substitute" ? "substitute-day pay" : "holiday pay"}</div></td>
+                                    <td className="px-4 py-2 text-xs"><Badge tone={LIFECYCLE[r.lifecycle].tone}>{LIFECYCLE[r.lifecycle].label}</Badge>
+                                        {r.export_version ? <div className="mt-1 text-muted-foreground">in export v{r.export_version}</div> : null}
+                                        {r.settlement ? <div className="mt-1 text-muted-foreground">{r.settlement.reference ?? r.settlement.note} · {r.settlement.settled_on}</div> : null}</td>
+                                    <td className="px-4 py-2 text-xs tabular-nums">{r.due_date ?? "not set"}
+                                        {r.original_pay_date && r.original_pay_date !== r.due_date && <div className="text-muted-foreground">first set {r.original_pay_date}</div>}
+                                        {r.deadline && <div className={r.overdue ? "font-medium text-warning" : "text-muted-foreground"}>{r.overdue ? "overdue · " : ""}deadline {r.deadline}</div>}
+                                        {r.carried && <div className="text-muted-foreground">carried from {r.carried_from}</div>}</td>
+                                    <td className="px-4 py-2 text-right tabular-nums">{money(r.amount)}</td>
+                                    <td className="px-4 py-2 text-xs tabular-nums">{r.pays_in_period ? `${r.pays_in_period.start_date} – ${r.pays_in_period.end_date}` : "—"}</td>
+                                    <td className="space-x-1 whitespace-nowrap px-4 py-2 text-right">
+                                        {r.lifecycle === "exported" && r.part !== "decision" &&
+                                            <Button size="sm" onClick={() => setSettling(r)}>Confirm paid</Button>}
+                                        <Button size="sm" variant="outline" onClick={() => onOpen(r.ent_id)}>Review</Button>
+                                    </td>
+                                </tr>
+                            ))}
+                        </tbody>
+                    </table>
+                </div>
+            )}
+            <div className="flex flex-wrap gap-2 border-t border-border px-4 py-2">
+                {rows.length > 6 && <Button size="sm" variant="ghost" onClick={() => setAll(!all)}>{all ? "Show fewer" : `Show all ${rows.length}`}</Button>}
+                <Button size="sm" variant="ghost" onClick={() => setWithSettled(!withSettled)}>{withSettled ? "Hide confirmed payments" : "Show confirmed payments"}</Button>
+            </div>
+            <SettleDialog row={settling} onClose={() => setSettling(null)} onDone={() => { setSettling(null); setBump((n) => n + 1); }} />
         </Card>
+    );
+}
+
+function SettleDialog({ row, onClose, onDone }: { row: OutstandingHoliday | null; onClose: () => void; onDone: () => void }) {
+    const toast = useToast();
+    const [f, setF] = useState({ reference: "", note: "", settled_on: "" });
+    const [error, setError] = useState<string | null>(null);
+    const [busy, setBusy] = useState(false);
+    async function save() {
+        if (!row || row.part === "decision") return;
+        setBusy(true); setError(null);
+        try {
+            await settleHoliday(row.ent_id, { part: row.part, reference: f.reference || undefined, note: f.note || undefined, settled_on: f.settled_on });
+            toast.success("Payment confirmed");
+            setF({ reference: "", note: "", settled_on: "" });
+            onDone();
+        } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
+    }
+    return (
+        <Dialog open={!!row} onOpenChange={(o) => !o && onClose()} title="Confirm the payment was made"
+                description={row ? `${row.name}: ${row.holiday_name} ${row.holiday_date}, ${money(row.amount)} in export v${row.export_version}. Owners and general managers only.` : ""}
+                footer={<><Button variant="outline" onClick={onClose}>Cancel</Button><Button onClick={save} disabled={busy || !f.settled_on || !(f.reference || f.note)}>Confirm paid</Button></>}>
+            <div className="space-y-3">
+                <Field label="Provider payment reference" htmlFor="st-ref"><Input id="st-ref" value={f.reference} onChange={(e) => setF({ ...f, reference: e.target.value })} /></Field>
+                <Field label="Or a note documenting how it was paid" htmlFor="st-note"><Textarea id="st-note" value={f.note} onChange={(e) => setF({ ...f, note: e.target.value })} /></Field>
+                <Field label="Paid on" htmlFor="st-date"><Input id="st-date" type="date" value={f.settled_on} onChange={(e) => setF({ ...f, settled_on: e.target.value })} /></Field>
+                <FormError message={error} />
+            </div>
+        </Dialog>
     );
 }
 
