@@ -97,7 +97,7 @@ OWNER=owner.smoke@example.org
 step() { echo; echo "== $*"; }
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)"; }
 fail() { echo "FAILED: $*" >&2; exit 1; }
-api_py() { docker compose exec -T -e PROSHIFTS_DISPOSABLE_DB="$DB_NAME" api python "$@"; }
+api_py() { docker compose exec -T -e DEMO_PW -e PROSHIFTS_DISPOSABLE_DB="$DB_NAME" api python "$@"; }
 
 step "1. Build and start every service; wait until all report healthy"
 docker compose up -d --build --wait --wait-timeout 420
